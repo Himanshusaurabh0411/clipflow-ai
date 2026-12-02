@@ -1,0 +1,14 @@
+.env
+.DS_Store
+.vercel/
+clipflow-ai-part1.zip
+backend/venv/
+backend/storage/
+backend/token.json
+backend/client_secrets.json
+backend/clipflow.db*
+__pycache__/
+frontend/node_modules/
+frontend/.next/
+frontend/next-env.d.ts
+frontend/tsconfig.tsbuildinfo

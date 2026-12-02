@@ -1,0 +1,214 @@
+"""YouTube OAuth, peak-time slot engine, and scheduled uploads."""
+import logging
+import threading
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import Flow
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+
+from config import (
+    BASE_DIR, CLIENT_SECRETS_FILE, TOKEN_FILE, YOUTUBE_REDIRECT_URI, YOUTUBE_SCOPES,
+)
+from database import SessionLocal
+from models import Clip, Job
+from utils import iso_utc
+
+log = logging.getLogger("clipflow.youtube")
+
+IST = ZoneInfo("Asia/Kolkata")
+PEAK_SLOTS_IST = [time(12, 30), time(18, 0), time(21, 0)]
+MIN_LEAD_MINUTES = 20  # YouTube needs publishAt comfortably in the future
+
+_pending_flows: dict[str, Flow] = {}
+_upload_lock = threading.Lock()
+_channel_cache: dict[str, dict[str, str | None]] = {}
+
+
+# --------------------------------------------------------------------------- OAuth
+def has_client_secrets() -> bool:
+    return CLIENT_SECRETS_FILE.exists()
+
+
+def _new_flow() -> Flow:
+    if not has_client_secrets():
+        raise FileNotFoundError(f"Missing {CLIENT_SECRETS_FILE}. Download OAuth credentials from Google Cloud.")
+    return Flow.from_client_secrets_file(
+        str(CLIENT_SECRETS_FILE), scopes=YOUTUBE_SCOPES, redirect_uri=YOUTUBE_REDIRECT_URI
+    )
+
+
+def start_login() -> str:
+    flow = _new_flow()
+    url, state = flow.authorization_url(
+        access_type="offline", prompt="consent", include_granted_scopes="true"
+    )
+    _pending_flows[state] = flow  # keeps the PKCE verifier for the callback
+    return url
+
+
+def finish_login(state: str, authorization_response: str) -> None:
+    flow = _pending_flows.pop(state, None)
+    if flow is None:
+        raise ValueError("Unknown or expired OAuth state. Start the login again.")
+    flow.fetch_token(authorization_response=authorization_response)
+    TOKEN_FILE.write_text(flow.credentials.to_json())
+    _channel_cache.clear()
+
+
+def get_credentials() -> Credentials | None:
+    if not TOKEN_FILE.exists():
+        return None
+    creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), YOUTUBE_SCOPES)
+    if creds.valid:
+        return creds
+    if creds.refresh_token:
+        try:
+            creds.refresh(Request())
+            TOKEN_FILE.write_text(creds.to_json())
+            return creds
+        except Exception as exc:
+            log.warning("Token refresh failed: %s", exc)
+    return None
+
+
+def is_authenticated() -> bool:
+    return get_credentials() is not None
+
+
+def get_channel_info(creds: Credentials | None = None) -> dict[str, str | None] | None:
+    """Return the authenticated channel's title and thumbnail URL, or None."""
+    if creds is None:
+        creds = get_credentials()
+    if creds is None:
+        return None
+    cache_key = creds.refresh_token or creds.token or ""
+    if cache_key and cache_key in _channel_cache:
+        return _channel_cache[cache_key]
+    try:
+        youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+        resp = youtube.channels().list(part="snippet", mine=True).execute()
+        items = resp.get("items") or []
+        if not items:
+            return None
+        snippet = items[0].get("snippet", {})
+        thumbs = snippet.get("thumbnails") or {}
+        thumb_url = (
+            (thumbs.get("medium") or {}).get("url")
+            or (thumbs.get("default") or {}).get("url")
+            or (thumbs.get("high") or {}).get("url")
+        )
+        info = {"title": snippet.get("title"), "thumbnail": thumb_url}
+        if cache_key:
+            _channel_cache[cache_key] = info
+        return info
+    except Exception as exc:
+        log.warning("Failed to fetch YouTube channel info: %s", exc)
+        return None
+
+
+def logout() -> None:
+    TOKEN_FILE.unlink(missing_ok=True)
+    _channel_cache.clear()
+
+
+# --------------------------------------------------------------------------- slot engine
+def next_peak_slots(taken: set[datetime], count: int) -> list[datetime]:
+    """Next `count` free 12:30 / 18:00 / 21:00 IST slots, returned as naive UTC datetimes."""
+    now_ist = datetime.now(IST) + timedelta(minutes=MIN_LEAD_MINUTES)
+    day = now_ist.date()
+    out: list[datetime] = []
+    while len(out) < count:
+        for t in PEAK_SLOTS_IST:
+            slot_ist = datetime.combine(day, t, tzinfo=IST)
+            slot_utc = slot_ist.astimezone(timezone.utc).replace(tzinfo=None)
+            if slot_ist >= now_ist and slot_utc not in taken:
+                out.append(slot_utc)
+                taken.add(slot_utc)
+                if len(out) == count:
+                    break
+        day += timedelta(days=1)
+    return out
+
+
+def assign_peak_slots(db, clip_ids: list[int], force: bool = False) -> None:
+    """Give clips without a valid future time the next free peak slots (in order)."""
+    clips = db.query(Clip).filter(Clip.id.in_(clip_ids)).order_by(Clip.id).all()
+    now_utc = datetime.utcnow() + timedelta(minutes=MIN_LEAD_MINUTES)
+    needing = [c for c in clips if force or c.scheduled_publish_at is None or c.scheduled_publish_at < now_utc]
+    if not needing:
+        return
+    need_ids = {c.id for c in needing}
+    taken = {
+        row[0].replace(microsecond=0)
+        for row in db.query(Clip.scheduled_publish_at)
+        .filter(Clip.scheduled_publish_at.is_not(None), Clip.id.not_in(need_ids))
+        .all()
+    }
+    for clip, slot in zip(needing, next_peak_slots(taken, len(needing))):
+        clip.scheduled_publish_at = slot
+    db.commit()
+
+
+# --------------------------------------------------------------------------- upload
+def _upload_one(creds: Credentials, clip: Clip) -> str:
+    youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+    tags = [h.lstrip("#") for h in (clip.hashtags or [])]
+    hashtag_line = " ".join(h if h.startswith("#") else f"#{h}" for h in (clip.hashtags or []))
+    description = f"{clip.description.strip()}\n\n{hashtag_line}".strip()
+    if "#shorts" not in description.lower():
+        description += " #Shorts"
+
+    body = {
+        "snippet": {
+            "title": clip.title[:100],
+            "description": description[:4900],
+            "tags": tags,
+            "categoryId": "22",
+        },
+        "status": {
+            "privacyStatus": "private",
+            "publishAt": iso_utc(clip.scheduled_publish_at),
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaFileUpload(
+        str(BASE_DIR / clip.output_path), mimetype="video/mp4",
+        chunksize=8 * 1024 * 1024, resumable=True,
+    )
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = None
+    while response is None:
+        _status, response = request.next_chunk()
+    return response["id"]
+
+
+def schedule_clips(clip_ids: list[int]) -> None:
+    """Upload clips to YouTube as private + publishAt. Runs in a background thread."""
+    with _upload_lock:
+        creds = get_credentials()
+        for clip_id in clip_ids:
+            with SessionLocal() as db:
+                clip = db.get(Clip, clip_id)
+                if clip is None or clip.upload_status in ("scheduled", "uploaded"):
+                    continue
+                job = db.get(Job, clip.job_id)
+                try:
+                    if creds is None:
+                        raise RuntimeError("YouTube is not connected.")
+                    if not clip.output_path:
+                        raise RuntimeError("Clip has not been rendered.")
+                    assign_peak_slots(db, [clip_id])
+                    db.refresh(clip)
+                    clip.youtube_video_id = _upload_one(creds, clip)
+                    clip.upload_status = "scheduled"
+                    db.commit()
+                except Exception as exc:
+                    log.exception("Upload failed for clip %s", clip_id)
+                    clip.upload_status = "failed"
+                    if job is not None:
+                        job.error_message = f"Upload failed for clip {clip_id}: {str(exc)[:500]}"
+                    db.commit()

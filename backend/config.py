@@ -1,0 +1,41 @@
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR.parent / ".env")
+load_dotenv(BASE_DIR / ".env")
+
+# Allow OAuth over plain http://localhost and tolerate Google's scope normalisation.
+os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
+os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
+
+STORAGE_DIR = BASE_DIR / "storage"
+RAW_DIR = STORAGE_DIR / "raw"
+CLIPS_DIR = STORAGE_DIR / "clips"
+SUBS_DIR = STORAGE_DIR / "subs"
+for _d in (RAW_DIR, CLIPS_DIR, SUBS_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+DATABASE_URL = f"sqlite:///{BASE_DIR / 'clipflow.db'}"
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = "gemini-2.5-flash"
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
+
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
+
+CLIENT_SECRETS_FILE = BASE_DIR / "client_secrets.json"
+TOKEN_FILE = BASE_DIR / "token.json"
+YOUTUBE_REDIRECT_URI = os.getenv(
+    "YOUTUBE_REDIRECT_URI", f"{BACKEND_URL}/api/auth/youtube/callback"
+)
+YOUTUBE_SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+]
+
+MIN_CLIP_SECONDS = 30.0
+MAX_CLIP_SECONDS = 58.0
