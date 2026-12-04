@@ -11,6 +11,8 @@ export type UploadStatus = "pending" | "scheduled" | "uploaded" | "failed";
 
 export type FramingMode = "center_crop" | "blurred_background";
 
+export type CaptionStyle = "bold_yellow" | "neon_green" | "clean_white" | "none";
+
 export interface Clip {
   id: number;
   job_id: number;
@@ -18,9 +20,15 @@ export interface Clip {
   end_time: number;
   virality_score: number;
   hook_reason: string;
+  hook_banner: string;
   title: string;
+  alt_titles: string[];
   description: string;
   hashtags: string[];
+  caption_style: CaptionStyle;
+  framing_mode: FramingMode;
+  hook_overlay: boolean;
+  render_version: number;
   output_path: string | null;
   video_url: string | null;
   scheduled_publish_at: string | null;
@@ -28,9 +36,15 @@ export interface Clip {
   upload_status: UploadStatus;
 }
 
+export interface ScheduleClip extends Clip {
+  job_video_title: string | null;
+  job_youtube_url: string;
+}
+
 export interface Job {
   id: number;
   youtube_url: string;
+  source_video_id: string | null;
   video_title: string | null;
   status: JobStatus;
   progress_percent: number;
@@ -38,6 +52,11 @@ export interface Job {
   auto_schedule: boolean;
   clip_count: number;
   framing_mode: FramingMode;
+  caption_style: CaptionStyle;
+  hook_overlay: boolean;
+  custom_prompt: string | null;
+  min_duration: number;
+  max_duration: number;
   created_at: string;
   clips: Clip[];
 }
@@ -46,6 +65,11 @@ export interface JobCreatePayload {
   youtube_url: string;
   clip_count: number;
   framing_mode: FramingMode;
+  caption_style: CaptionStyle;
+  hook_overlay: boolean;
+  custom_prompt?: string | null;
+  min_duration: number;
+  max_duration: number;
   auto_schedule: boolean;
 }
 
@@ -53,7 +77,17 @@ export interface ClipUpdatePayload {
   title?: string;
   description?: string;
   hashtags?: string[];
+  hook_banner?: string;
   scheduled_publish_at?: string | null;
+}
+
+export interface ClipRerenderPayload {
+  start_time?: number;
+  end_time?: number;
+  caption_style?: CaptionStyle;
+  framing_mode?: FramingMode;
+  hook_overlay?: boolean;
+  hook_banner?: string;
 }
 
 export interface YouTubeAuthStatus {
@@ -61,4 +95,12 @@ export interface YouTubeAuthStatus {
   has_client_secrets: boolean;
   channel_title: string | null;
   channel_thumbnail: string | null;
+}
+
+export interface StorageStats {
+  raw_files: number;
+  raw_bytes: number;
+  clip_files: number;
+  clip_bytes: number;
+  transcript_files: number;
 }

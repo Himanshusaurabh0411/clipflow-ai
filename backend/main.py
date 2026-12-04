@@ -1,25 +1,33 @@
 import logging
 import re
+import shutil
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import (
+    BackgroundTasks, Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 import youtube_service as yt
-from config import BASE_DIR, CLIPS_DIR, FRONTEND_URL
+from config import BASE_DIR, CLIPS_DIR, FRONTEND_URL, RAW_DIR, SUBS_DIR, TRANSCRIPTS_DIR
 from database import SessionLocal, get_db, init_db
 from models import Clip, Job
-from pipeline import run_pipeline
-from schemas import BatchScheduleRequest, ClipOut, ClipUpdate, JobCreate, JobOut
-from utils import to_naive_utc
+from pipeline import get_job_cache_key, rerender_single_clip, run_pipeline
+from schemas import (
+    BatchScheduleRequest, ClipOut, ClipRerenderRequest, ClipUpdate,
+    JobCreate, JobOut, ScheduleClipOut, ScheduleClipRequest, StorageStatsOut,
+)
+from utils import extract_youtube_id, to_naive_utc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
 YT_URL_RE = re.compile(r"^(https?://)?(www\.|m\.)?(youtube\.com|youtu\.be)/", re.I)
 ACTIVE = ("queued", "downloading", "transcribing", "analyzing", "rendering")
+ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
 
 
 @asynccontextmanager
@@ -48,13 +56,83 @@ app.mount("/media/clips", StaticFiles(directory=CLIPS_DIR), name="clips")
 # --------------------------------------------------------------------------- jobs
 @app.post("/api/jobs", response_model=JobOut)
 def create_job(body: JobCreate, tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    if not YT_URL_RE.match(body.youtube_url.strip()):
+    url = body.youtube_url.strip()
+    if not YT_URL_RE.match(url):
         raise HTTPException(422, "Please provide a valid YouTube URL.")
     job = Job(
-        youtube_url=body.youtube_url.strip(), clip_count=body.clip_count,
-        framing_mode=body.framing_mode, auto_schedule=body.auto_schedule,
+        youtube_url=url,
+        source_video_id=extract_youtube_id(url),
+        clip_count=body.clip_count,
+        framing_mode=body.framing_mode,
+        caption_style=body.caption_style,
+        hook_overlay=body.hook_overlay,
+        custom_prompt=body.custom_prompt.strip() if body.custom_prompt else None,
+        min_duration=body.min_duration,
+        max_duration=body.max_duration,
+        auto_schedule=body.auto_schedule,
     )
     db.add(job)
+    db.commit()
+    db.refresh(job)
+    tasks.add_task(run_pipeline, job.id)
+    return JobOut.model_validate(job)
+
+
+@app.post("/api/jobs/upload", response_model=JobOut)
+def upload_local_job(
+    tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    clip_count: int = Form(3, ge=1, le=5),
+    framing_mode: str = Form("center_crop"),
+    caption_style: str = Form("bold_yellow"),
+    hook_overlay: bool = Form(True),
+    custom_prompt: str | None = Form(None),
+    min_duration: float = Form(30.0, ge=10.0, le=50.0),
+    max_duration: float = Form(58.0, ge=15.0, le=59.0),
+    auto_schedule: bool = Form(False),
+    db: Session = Depends(get_db),
+):
+    if framing_mode not in ("center_crop", "blurred_background"):
+        raise HTTPException(422, "Invalid framing_mode.")
+    if caption_style not in ("bold_yellow", "neon_green", "clean_white", "none"):
+        raise HTTPException(422, "Invalid caption_style.")
+    if max_duration < min_duration + 5.0:
+        raise HTTPException(422, "max_duration must be at least 5 seconds greater than min_duration.")
+
+    orig_name = Path(file.filename or "upload.mp4").name
+    ext = Path(orig_name).suffix.lower() or ".mp4"
+    if ext not in ALLOWED_VIDEO_EXTS:
+        raise HTTPException(422, f"Unsupported video format '{ext}'. Use MP4, MOV, MKV, or WebM.")
+
+    job = Job(
+        youtube_url=f"local://{orig_name}",
+        video_title=Path(orig_name).stem[:500] or "Local Video",
+        clip_count=clip_count,
+        framing_mode=framing_mode,
+        caption_style=caption_style,
+        hook_overlay=hook_overlay,
+        custom_prompt=custom_prompt.strip() if custom_prompt else None,
+        min_duration=min_duration,
+        max_duration=max_duration,
+        auto_schedule=auto_schedule,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+
+    dest = RAW_DIR / f"local_{job.id}{ext}"
+    try:
+        with dest.open("wb") as out_fp:
+            shutil.copyfileobj(file.file, out_fp)
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        db.delete(job)
+        db.commit()
+        raise HTTPException(500, f"Failed to save uploaded video: {exc}") from exc
+    finally:
+        file.file.close()
+
+    job.source_video_id = f"local_{job.id}"
     db.commit()
     db.refresh(job)
     tasks.add_task(run_pipeline, job.id)
@@ -75,6 +153,57 @@ def get_job(job_id: int, db: Session = Depends(get_db)):
     return JobOut.model_validate(job)
 
 
+@app.post("/api/jobs/{job_id}/retry", response_model=JobOut)
+def retry_job(job_id: int, tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    job = db.get(Job, job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    if job.status in ACTIVE:
+        raise HTTPException(409, "Job is already running.")
+    job.status = "queued"
+    job.progress_percent = 0
+    job.error_message = None
+    db.commit()
+    db.refresh(job)
+    tasks.add_task(run_pipeline, job.id)
+    return JobOut.model_validate(job)
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: int, db: Session = Depends(get_db)):
+    job = db.get(Job, job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    if job.status in ACTIVE:
+        raise HTTPException(409, "Cannot delete a job while it is still processing.")
+
+    cache_key = get_job_cache_key(job)
+    for clip in job.clips:
+        if clip.output_path:
+            (BASE_DIR / clip.output_path).unlink(missing_ok=True)
+        (SUBS_DIR / f"clip_{clip.id}.ass").unlink(missing_ok=True)
+
+    other_refs = (
+        db.query(Job)
+        .filter(Job.id != job_id, Job.source_video_id == job.source_video_id)
+        .count()
+        if job.source_video_id
+        else 0
+    )
+
+    db.delete(job)
+    db.commit()
+
+    if other_refs == 0:
+        (RAW_DIR / f"{cache_key}.mp4").unlink(missing_ok=True)
+        (RAW_DIR / f"{job_id}.mp4").unlink(missing_ok=True)
+        for p in RAW_DIR.glob(f"local_{job_id}.*"):
+            p.unlink(missing_ok=True)
+        (TRANSCRIPTS_DIR / f"{cache_key}.json").unlink(missing_ok=True)
+
+    return {"deleted": True, "job_id": job_id}
+
+
 # --------------------------------------------------------------------------- clips
 def _get_clip(db: Session, clip_id: int) -> Clip:
     clip = db.get(Clip, clip_id)
@@ -91,14 +220,52 @@ def update_clip(clip_id: int, body: ClipUpdate, db: Session = Depends(get_db)):
     data = body.model_dump(exclude_unset=True)
     if "scheduled_publish_at" in data:
         clip.scheduled_publish_at = to_naive_utc(data["scheduled_publish_at"])
-    for field in ("title", "description", "hashtags"):
+    for field in ("title", "description", "hashtags", "hook_banner"):
         if field in data and data[field] is not None:
             setattr(clip, field, data[field])
     db.commit()
+    db.refresh(clip)
     return ClipOut.model_validate(clip)
 
 
-def _queue_schedule(db: Session, clip_ids: list[int], tasks: BackgroundTasks) -> list[Clip]:
+@app.post("/api/clips/{clip_id}/rerender", response_model=ClipOut)
+def rerender_clip(clip_id: int, body: ClipRerenderRequest, db: Session = Depends(get_db)):
+    clip = _get_clip(db, clip_id)
+    if clip.upload_status in ("scheduled", "uploaded"):
+        raise HTTPException(409, "This clip is already on YouTube and cannot be re-rendered.")
+
+    new_start = body.start_time if body.start_time is not None else clip.start_time
+    new_end = body.end_time if body.end_time is not None else clip.end_time
+    if new_end <= new_start or (new_end - new_start) < 5.0 or (new_end - new_start) > 60.0:
+        raise HTTPException(422, "Clip duration after trimming must be between 5 and 60 seconds.")
+
+    clip.start_time = round(new_start, 2)
+    clip.end_time = round(new_end, 2)
+    if body.caption_style is not None:
+        clip.caption_style = body.caption_style
+    if body.framing_mode is not None:
+        clip.framing_mode = body.framing_mode
+    if body.hook_overlay is not None:
+        clip.hook_overlay = body.hook_overlay
+    if body.hook_banner is not None:
+        clip.hook_banner = body.hook_banner.strip()[:45].upper()
+    db.commit()
+
+    try:
+        updated = rerender_single_clip(clip_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(500, f"Re-render failed: {exc}") from exc
+    return ClipOut.model_validate(updated)
+
+
+def _queue_schedule(
+    db: Session,
+    clip_ids: list[int],
+    tasks: BackgroundTasks,
+    publish_now: bool = False,
+) -> list[Clip]:
     if not yt.is_authenticated():
         raise HTTPException(401, "Connect your YouTube channel first.")
     clips = db.query(Clip).filter(Clip.id.in_(clip_ids)).order_by(Clip.id).all()
@@ -112,14 +279,21 @@ def _queue_schedule(db: Session, clip_ids: list[int], tasks: BackgroundTasks) ->
             raise HTTPException(409, f"Clip {c.id} has no rendered video file.")
         todo.append(c.id)
     if todo:
-        yt.assign_peak_slots(db, todo)
-        tasks.add_task(yt.schedule_clips, todo)
+        if not publish_now:
+            yt.assign_peak_slots(db, todo)
+        tasks.add_task(yt.schedule_clips, todo, publish_now)
     return clips
 
 
 @app.post("/api/clips/{clip_id}/schedule", response_model=ClipOut, status_code=202)
-def schedule_clip(clip_id: int, tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    clips = _queue_schedule(db, [clip_id], tasks)
+def schedule_clip(
+    clip_id: int,
+    tasks: BackgroundTasks,
+    body: ScheduleClipRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+):
+    publish_now = bool(body and body.publish_now)
+    clips = _queue_schedule(db, [clip_id], tasks, publish_now=publish_now)
     db.refresh(clips[0])
     return ClipOut.model_validate(clips[0])
 
@@ -130,6 +304,59 @@ def schedule_batch(body: BatchScheduleRequest, tasks: BackgroundTasks, db: Sessi
     for c in clips:
         db.refresh(c)
     return [ClipOut.model_validate(c) for c in clips]
+
+
+@app.get("/api/schedule", response_model=list[ScheduleClipOut])
+def get_schedule_queue(db: Session = Depends(get_db)):
+    rows = (
+        db.query(Clip, Job.video_title, Job.youtube_url)
+        .join(Job, Clip.job_id == Job.id)
+        .filter(Clip.output_path.is_not(None))
+        .order_by(Clip.scheduled_publish_at.asc().nullslast(), Clip.id.desc())
+        .all()
+    )
+    out: list[ScheduleClipOut] = []
+    for clip, vtitle, yurl in rows:
+        base = ClipOut.model_validate(clip).model_dump()
+        out.append(ScheduleClipOut(**base, job_video_title=vtitle, job_youtube_url=yurl))
+    return out
+
+
+# --------------------------------------------------------------------------- storage
+def _dir_stats(directory: Path) -> tuple[int, int]:
+    files = [p for p in directory.iterdir() if p.is_file()]
+    return len(files), sum(p.stat().st_size for p in files)
+
+
+@app.get("/api/storage/stats", response_model=StorageStatsOut)
+def storage_stats():
+    raw_files, raw_bytes = _dir_stats(RAW_DIR)
+    clip_files, clip_bytes = _dir_stats(CLIPS_DIR)
+    t_files, _ = _dir_stats(TRANSCRIPTS_DIR)
+    return StorageStatsOut(
+        raw_files=raw_files,
+        raw_bytes=raw_bytes,
+        clip_files=clip_files,
+        clip_bytes=clip_bytes,
+        transcript_files=t_files,
+    )
+
+
+@app.post("/api/storage/cleanup", response_model=StorageStatsOut)
+def cleanup_raw_storage(db: Session = Depends(get_db)):
+    active_jobs = db.query(Job).filter(Job.status.in_(ACTIVE)).all()
+    protected_names = set()
+    for j in active_jobs:
+        key = get_job_cache_key(j)
+        protected_names.add(f"{key}.mp4")
+        protected_names.add(f"{j.id}.mp4")
+        for p in RAW_DIR.glob(f"local_{j.id}.*"):
+            protected_names.add(p.name)
+
+    for p in RAW_DIR.iterdir():
+        if p.is_file() and p.name not in protected_names:
+            p.unlink(missing_ok=True)
+    return storage_stats()
 
 
 # --------------------------------------------------------------------------- YouTube auth

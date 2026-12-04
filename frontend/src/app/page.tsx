@@ -1,25 +1,41 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CheckCircle2, X, AlertCircle } from "lucide-react";
+import { AlertCircle, CheckCircle2, X } from "lucide-react";
 import {
   ACTIVE_JOB_STATUSES,
+  cleanupRawStorage,
   createJob,
+  deleteJob,
   fetchJob,
+  fetchStorageStats,
   fetchYouTubeStatus,
   listJobs,
   logoutYouTube,
+  retryJob,
+  uploadLocalJob,
 } from "@/lib/api";
-import type { Clip, FramingMode, Job, YouTubeAuthStatus } from "@/lib/types";
-import { TopBar } from "@/components/TopBar";
+import type {
+  Clip,
+  Job,
+  JobCreatePayload,
+  StorageStats,
+  YouTubeAuthStatus,
+} from "@/lib/types";
+import { TopBar, type WorkspaceTab } from "@/components/TopBar";
 import { SubmissionPanel } from "@/components/SubmissionPanel";
 import { JobTracker } from "@/components/JobTracker";
 import { ClipReviewGrid } from "@/components/ClipReviewGrid";
+import { ScheduleQueue } from "@/components/ScheduleQueue";
 
 export default function DashboardPage() {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("studio");
   const [authStatus, setAuthStatus] = useState<YouTubeAuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [loggingOut, setLoggingOut] = useState(false);
+
+  const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
+  const [cleaningStorage, setCleaningStorage] = useState(false);
 
   const [autoSchedule, setAutoSchedule] = useState(false);
 
@@ -39,7 +55,15 @@ export default function DashboardPage() {
   const activeJobId = activeJob?.id ?? null;
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Load initial YouTube auth status, OAuth callback toast, and recent jobs
+  const refreshStorage = useCallback(async () => {
+    try {
+      setStorageStats(await fetchStorageStats());
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  // Load initial YouTube auth status, OAuth callback toast, storage stats, and recent jobs
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const ytParam = params.get("youtube");
@@ -61,13 +85,15 @@ export default function DashboardPage() {
 
     async function bootstrap() {
       try {
-        const [status, jobs] = await Promise.all([
+        const [status, jobs, stats] = await Promise.all([
           fetchYouTubeStatus(),
           listJobs(20),
+          fetchStorageStats().catch(() => null),
         ]);
         if (cancelled) return;
         setAuthStatus(status);
         setRecentJobs(jobs);
+        if (stats) setStorageStats(stats);
         if (jobs.length > 0) {
           setActiveJob(jobs[0]);
         }
@@ -120,6 +146,10 @@ export default function DashboardPage() {
           prev.map((j) => (j.id === latest.id ? latest : j))
         );
 
+        if (!ACTIVE_JOB_STATUSES.has(latest.status)) {
+          refreshStorage();
+        }
+
         // Clear scheduling indicator for clips that finished uploading or failed
         setSchedulingClipIds((prev) => {
           if (prev.size === 0) return prev;
@@ -149,7 +179,7 @@ export default function DashboardPage() {
         pollTimerRef.current = null;
       }
     };
-  }, [shouldPoll, activeJobId, authStatus?.authenticated]);
+  }, [shouldPoll, activeJobId, authStatus?.authenticated, refreshStorage]);
 
   const handleLogout = useCallback(async () => {
     setLoggingOut(true);
@@ -170,32 +200,62 @@ export default function DashboardPage() {
     }
   }, []);
 
-  const handleSubmitJob = useCallback(
-    async (payload: {
-      youtube_url: string;
-      clip_count: number;
-      framing_mode: FramingMode;
-      auto_schedule: boolean;
-    }) => {
-      setSubmitting(true);
-      setSubmitError(null);
-      try {
-        const created = await createJob(payload);
-        setActiveJob(created);
-        setRecentJobs((prev) => [
-          created,
-          ...prev.filter((j) => j.id !== created.id),
-        ]);
-      } catch (err) {
-        setSubmitError(
-          err instanceof Error ? err.message : "Failed to create job."
-        );
-      } finally {
-        setSubmitting(false);
-      }
-    },
-    []
-  );
+  const handleCleanupStorage = useCallback(async () => {
+    setCleaningStorage(true);
+    try {
+      const next = await cleanupRawStorage();
+      setStorageStats(next);
+      setBanner({
+        type: "success",
+        text: "Cleaned cached raw source videos.",
+      });
+    } catch (err) {
+      setBanner({
+        type: "error",
+        text: err instanceof Error ? err.message : "Cleanup failed.",
+      });
+    } finally {
+      setCleaningStorage(false);
+    }
+  }, []);
+
+  const handleSubmitJob = useCallback(async (payload: JobCreatePayload) => {
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const created = await createJob(payload);
+      setActiveJob(created);
+      setRecentJobs((prev) => [
+        created,
+        ...prev.filter((j) => j.id !== created.id),
+      ]);
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : "Failed to create job."
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }, []);
+
+  const handleUploadJob = useCallback(async (formData: FormData) => {
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const created = await uploadLocalJob(formData);
+      setActiveJob(created);
+      setRecentJobs((prev) => [
+        created,
+        ...prev.filter((j) => j.id !== created.id),
+      ]);
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : "Failed to upload video."
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }, []);
 
   const handleSelectJob = useCallback(async (job: Job) => {
     setActiveJob(job);
@@ -208,6 +268,57 @@ export default function DashboardPage() {
       // keep selected snapshot if fetch fails
     }
   }, []);
+
+  const handleOpenJobFromQueue = useCallback(async (jobId: number) => {
+    setActiveTab("studio");
+    try {
+      const fresh = await fetchJob(jobId);
+      setActiveJob(fresh);
+      setRecentJobs((prev) => {
+        const exists = prev.some((j) => j.id === fresh.id);
+        return exists
+          ? prev.map((j) => (j.id === fresh.id ? fresh : j))
+          : [fresh, ...prev];
+      });
+    } catch {
+      // ignore if job cannot be fetched
+    }
+  }, []);
+
+  const handleRetryJob = useCallback(async (jobId: number) => {
+    try {
+      const retried = await retryJob(jobId);
+      setActiveJob((prev) => (prev?.id === jobId ? retried : prev));
+      setRecentJobs((prev) => prev.map((j) => (j.id === jobId ? retried : j)));
+    } catch (err) {
+      setBanner({
+        type: "error",
+        text: err instanceof Error ? err.message : "Failed to retry job.",
+      });
+    }
+  }, []);
+
+  const handleDeleteJob = useCallback(
+    async (jobId: number) => {
+      try {
+        await deleteJob(jobId);
+        setRecentJobs((prev) => {
+          const remaining = prev.filter((j) => j.id !== jobId);
+          setActiveJob((cur) =>
+            cur?.id === jobId ? remaining[0] ?? null : cur
+          );
+          return remaining;
+        });
+        refreshStorage();
+      } catch (err) {
+        setBanner({
+          type: "error",
+          text: err instanceof Error ? err.message : "Failed to delete job.",
+        });
+      }
+    },
+    [refreshStorage]
+  );
 
   const handleClipUpdated = useCallback((updated: Clip) => {
     setActiveJob((prev) =>
@@ -259,12 +370,17 @@ export default function DashboardPage() {
   return (
     <div className="min-h-screen bg-[#08090d] text-zinc-100">
       <TopBar
+        activeTab={activeTab}
+        onChangeTab={setActiveTab}
         authStatus={authStatus}
         authLoading={authLoading}
         loggingOut={loggingOut}
         onLogout={handleLogout}
         autoSchedule={autoSchedule}
         onToggleAutoSchedule={setAutoSchedule}
+        storageStats={storageStats}
+        cleaningStorage={cleaningStorage}
+        onCleanupStorage={handleCleanupStorage}
       />
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
@@ -295,27 +411,40 @@ export default function DashboardPage() {
           </div>
         )}
 
-        <SubmissionPanel
-          autoSchedule={autoSchedule}
-          onToggleAutoSchedule={setAutoSchedule}
-          onSubmitJob={handleSubmitJob}
-          submitting={submitting}
-          submitError={submitError}
-          recentJobs={recentJobs}
-          activeJobId={activeJobId}
-          onSelectJob={handleSelectJob}
-        />
+        {activeTab === "studio" ? (
+          <>
+            <SubmissionPanel
+              autoSchedule={autoSchedule}
+              onSubmitJob={handleSubmitJob}
+              onUploadJob={handleUploadJob}
+              submitting={submitting}
+              submitError={submitError}
+              recentJobs={recentJobs}
+              activeJobId={activeJobId}
+              onSelectJob={handleSelectJob}
+              onRetryJob={handleRetryJob}
+              onDeleteJob={handleDeleteJob}
+            />
 
-        {activeJob && <JobTracker job={activeJob} />}
+            {activeJob && (
+              <JobTracker job={activeJob} onRetryJob={handleRetryJob} />
+            )}
 
-        {activeJob && activeJob.clips.length > 0 && (
-          <ClipReviewGrid
-            clips={activeJob.clips}
+            {activeJob && activeJob.clips.length > 0 && (
+              <ClipReviewGrid
+                clips={activeJob.clips}
+                youtubeConnected={Boolean(authStatus?.authenticated)}
+                schedulingClipIds={schedulingClipIds}
+                onClipUpdated={handleClipUpdated}
+                onClipsBatchUpdated={handleClipsBatchUpdated}
+                onClipSchedulingStarted={handleClipSchedulingStarted}
+              />
+            )}
+          </>
+        ) : (
+          <ScheduleQueue
             youtubeConnected={Boolean(authStatus?.authenticated)}
-            schedulingClipIds={schedulingClipIds}
-            onClipUpdated={handleClipUpdated}
-            onClipsBatchUpdated={handleClipsBatchUpdated}
-            onClipSchedulingStarted={handleClipSchedulingStarted}
+            onOpenJob={handleOpenJobFromQueue}
           />
         )}
       </main>

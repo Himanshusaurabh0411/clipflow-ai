@@ -1,8 +1,11 @@
 import type {
   Clip,
+  ClipRerenderPayload,
   ClipUpdatePayload,
   Job,
   JobCreatePayload,
+  ScheduleClip,
+  StorageStats,
   YouTubeAuthStatus,
 } from "./types";
 
@@ -18,29 +21,34 @@ export const ACTIVE_JOB_STATUSES = new Set([
   "rendering",
 ]);
 
+async function parseError(res: Response): Promise<string> {
+  let message = `Request failed (${res.status})`;
+  try {
+    const data = await res.json();
+    if (typeof data?.detail === "string") {
+      message = data.detail;
+    } else if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
+      message = data.detail[0].msg;
+    }
+  } catch {
+    // ignore non-JSON error bodies
+  }
+  return message;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
-      "Content-Type": "application/json",
+      ...(isFormData ? {} : { "Content-Type": "application/json" }),
       ...(init?.headers || {}),
     },
     cache: "no-store",
   });
 
   if (!res.ok) {
-    let message = `Request failed (${res.status})`;
-    try {
-      const data = await res.json();
-      if (typeof data?.detail === "string") {
-        message = data.detail;
-      } else if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
-        message = data.detail[0].msg;
-      }
-    } catch {
-      // ignore non-JSON error bodies
-    }
-    throw new Error(message);
+    throw new Error(await parseError(res));
   }
 
   return (await res.json()) as T;
@@ -75,12 +83,31 @@ export function createJob(payload: JobCreatePayload): Promise<Job> {
   });
 }
 
+export function uploadLocalJob(formData: FormData): Promise<Job> {
+  return request<Job>("/api/jobs/upload", {
+    method: "POST",
+    body: formData,
+  });
+}
+
 export function listJobs(limit = 20): Promise<Job[]> {
   return request<Job[]>(`/api/jobs?limit=${limit}`);
 }
 
 export function fetchJob(jobId: number): Promise<Job> {
   return request<Job>(`/api/jobs/${jobId}`);
+}
+
+export function retryJob(jobId: number): Promise<Job> {
+  return request<Job>(`/api/jobs/${jobId}/retry`, {
+    method: "POST",
+  });
+}
+
+export function deleteJob(jobId: number): Promise<{ deleted: boolean; job_id: number }> {
+  return request<{ deleted: boolean; job_id: number }>(`/api/jobs/${jobId}`, {
+    method: "DELETE",
+  });
 }
 
 export function updateClip(
@@ -93,9 +120,20 @@ export function updateClip(
   });
 }
 
-export function scheduleClip(clipId: number): Promise<Clip> {
+export function rerenderClip(
+  clipId: number,
+  payload: ClipRerenderPayload
+): Promise<Clip> {
+  return request<Clip>(`/api/clips/${clipId}/rerender`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function scheduleClip(clipId: number, publishNow = false): Promise<Clip> {
   return request<Clip>(`/api/clips/${clipId}/schedule`, {
     method: "POST",
+    body: JSON.stringify({ publish_now: publishNow }),
   });
 }
 
@@ -103,6 +141,20 @@ export function scheduleBatch(clipIds: number[]): Promise<Clip[]> {
   return request<Clip[]>("/api/clips/schedule-batch", {
     method: "POST",
     body: JSON.stringify({ clip_ids: clipIds }),
+  });
+}
+
+export function fetchScheduleQueue(): Promise<ScheduleClip[]> {
+  return request<ScheduleClip[]>("/api/schedule");
+}
+
+export function fetchStorageStats(): Promise<StorageStats> {
+  return request<StorageStats>("/api/storage/stats");
+}
+
+export function cleanupRawStorage(): Promise<StorageStats> {
+  return request<StorageStats>("/api/storage/cleanup", {
+    method: "POST",
   });
 }
 
@@ -136,14 +188,23 @@ export function formatIstSlot(isoString: string | null): string {
   if (!isoString) return "Not scheduled";
   const d = new Date(isoString);
   if (Number.isNaN(d.getTime())) return "Invalid date";
-  return new Intl.DateTimeFormat("en-IN", {
-    timeZone: "Asia/Kolkata",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true,
-  }).format(d) + " IST";
+  return (
+    new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    }).format(d) + " IST"
+  );
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes <= 0) return "0 MB";
+  const mb = bytes / (1024 * 1024);
+  if (mb < 1024) return `${mb.toFixed(mb >= 100 ? 0 : 1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
 }
 
 export function parseHashtagInput(raw: string): string[] {

@@ -1,10 +1,14 @@
-"""Download -> transcribe -> Gemini viral analysis -> ASS captions -> 9:16 ffmpeg render."""
+"""Download -> cached Whisper transcription -> Gemini viral analysis -> ASS captions -> parallel 9:16 ffmpeg render."""
+import json
 import logging
+import os
 import re
 import subprocess
 import threading
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from google import genai
@@ -12,14 +16,17 @@ from google.genai import types
 from pydantic import BaseModel
 
 from config import (
-    CLIPS_DIR, GEMINI_API_KEY, GEMINI_MODEL, MAX_CLIP_SECONDS, MIN_CLIP_SECONDS,
-    RAW_DIR, SUBS_DIR, WHISPER_MODEL,
+    CLIPS_DIR, GEMINI_API_KEY, GEMINI_MODEL, MAX_CLIP_SECONDS, MAX_RENDER_WORKERS,
+    MIN_CLIP_SECONDS, RAW_DIR, SUBS_DIR, TRANSCRIPTS_DIR, WHISPER_MODEL,
 )
 from database import SessionLocal
 from models import Clip, Job
+from utils import extract_youtube_id
 
 log = logging.getLogger("clipflow.pipeline")
 _PIPELINE_LOCK = threading.Lock()  # one heavy job at a time on a laptop
+_WHISPER_LOCK = threading.Lock()
+_WHISPER_MODEL = None
 
 YTDLP_FORMAT = (
     "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
@@ -39,7 +46,9 @@ class ClipPlan(BaseModel):
     end_time: float
     virality_score: int
     hook_reason: str
+    hook_banner: str = ""
     title: str
+    alt_titles: list[str] = []
     description: str
     hashtags: list[str]
 
@@ -67,11 +76,98 @@ def _normalize_tags(tags: list[str]) -> list[str]:
     return out[:8]
 
 
+def get_job_cache_key(job: Job) -> str:
+    """Stable cache key for raw video & transcript files."""
+    if job.source_video_id:
+        return job.source_video_id
+    yt_id = extract_youtube_id(job.youtube_url)
+    if yt_id:
+        return yt_id
+    return f"job_{job.id}"
+
+
+def resolve_raw_video_path(job: Job) -> Path | None:
+    """Locate the raw video file for a job (by cache key or legacy job_id.mp4)."""
+    candidates = [
+        RAW_DIR / f"{get_job_cache_key(job)}.mp4",
+        RAW_DIR / f"{job.id}.mp4",
+    ]
+    for path in candidates:
+        if path.exists() and path.stat().st_size > 1024:
+            return path
+    # Support uploaded local videos with non-mp4 extensions
+    for path in RAW_DIR.glob(f"local_{job.id}.*"):
+        if path.is_file() and path.stat().st_size > 1024:
+            return path
+    return None
+
+
+@lru_cache(maxsize=1)
+def _supports_videotoolbox() -> bool:
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return proc.returncode == 0 and "h264_videotoolbox" in proc.stdout
+    except Exception:
+        return False
+
+
+def _has_audio_stream(src: Path) -> bool:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(src),
+            ],
+            capture_output=True, text=True, timeout=5,
+        )
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+    except Exception:
+        return True
+
+
+def _get_whisper_model():
+    global _WHISPER_MODEL
+    if _WHISPER_MODEL is not None:
+        return _WHISPER_MODEL
+    with _WHISPER_LOCK:
+        if _WHISPER_MODEL is None:
+            from faster_whisper import WhisperModel
+
+            threads = min(8, os.cpu_count() or 4)
+            log.info("Loading Whisper model '%s' (cpu_threads=%s)", WHISPER_MODEL, threads)
+            _WHISPER_MODEL = WhisperModel(
+                WHISPER_MODEL, device="cpu", compute_type="int8", cpu_threads=threads
+            )
+    return _WHISPER_MODEL
+
+
 # --------------------------------------------------------------------------- download
-def download_video(url: str, job_id: int) -> tuple[str, Path]:
-    out = RAW_DIR / f"{job_id}.mp4"
+def download_video(url: str, job_id: int, cache_key: str) -> tuple[str, Path]:
+    out = RAW_DIR / f"{cache_key}.mp4"
+    if out.exists() and out.stat().st_size > 1024:
+        log.info("Job %s reusing cached video %s", job_id, out.name)
+        with SessionLocal() as db:
+            prev = (
+                db.query(Job.video_title)
+                .filter(Job.source_video_id == cache_key, Job.video_title.is_not(None))
+                .order_by(Job.id.desc())
+                .first()
+            )
+        if prev and prev[0]:
+            return prev[0], out
+        probe = subprocess.run(
+            ["yt-dlp", "--no-playlist", "--get-title", url],
+            capture_output=True, text=True,
+        )
+        title = (probe.stdout.strip().splitlines() or ["Untitled video"])[-1]
+        return title, out
+
     cmd = [
         "yt-dlp", "--no-playlist", "-q", "--no-warnings", "--force-overwrites",
+        "--concurrent-fragments", "4",
         "-f", YTDLP_FORMAT, "--merge-output-format", "mp4",
         "-o", str(out), "--print", "title", "--no-simulate", url,
     ]
@@ -83,29 +179,76 @@ def download_video(url: str, job_id: int) -> tuple[str, Path]:
 
 
 # --------------------------------------------------------------------------- transcription
-def transcribe(video: Path, job_id: int) -> tuple[list[Word], float]:
-    from faster_whisper import WhisperModel
+def load_cached_transcript(cache_key: str) -> tuple[list[Word], float] | None:
+    cache_file = TRANSCRIPTS_DIR / f"{cache_key}.json"
+    if not cache_file.exists():
+        return None
+    try:
+        payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        words = [Word(float(w["s"]), float(w["e"]), str(w["w"])) for w in payload["words"]]
+        duration = float(payload.get("duration") or (words[-1].end if words else 0.0))
+        if words:
+            return words, duration
+    except Exception as exc:
+        log.warning("Failed to load transcript cache %s: %s", cache_file.name, exc)
+    return None
 
-    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-    segments, info = model.transcribe(
-        str(video), word_timestamps=True, vad_filter=True, beam_size=1
-    )
-    duration = float(info.duration or 0)
-    words: list[Word] = []
-    last_pct = -1
-    for seg in segments:
-        for w in seg.words or []:
-            text = w.word.strip()
-            if text:
-                words.append(Word(round(w.start, 3), round(w.end, 3), text))
-        if duration:
-            pct = 20 + int(35 * min(seg.end / duration, 1.0))
-            if pct != last_pct:
-                _set_job(job_id, progress_percent=pct)
-                last_pct = pct
-    if not words:
-        raise RuntimeError("No speech detected in this video.")
-    return words, (duration or words[-1].end)
+
+def _save_transcript_cache(cache_key: str, words: list[Word], duration: float) -> None:
+    cache_file = TRANSCRIPTS_DIR / f"{cache_key}.json"
+    data = {
+        "duration": duration,
+        "words": [{"s": w.start, "e": w.end, "w": w.word} for w in words],
+    }
+    cache_file.write_text(json.dumps(data), encoding="utf-8")
+
+
+def transcribe(video: Path, job_id: int, cache_key: str) -> tuple[list[Word], float]:
+    cached = load_cached_transcript(cache_key)
+    if cached is not None:
+        log.info("Job %s reusing cached transcript (%s words)", job_id, len(cached[0]))
+        _set_job(job_id, progress_percent=55)
+        return cached
+
+    # Extract lightweight 16kHz mono WAV so Whisper doesn't decode 1080p video frames
+    tmp_wav = RAW_DIR / f"{cache_key}_{job_id}_16k.wav"
+    audio_input = video
+    try:
+        wav_proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
+                "-c:a", "pcm_s16le", str(tmp_wav),
+            ],
+            capture_output=True, text=True,
+        )
+        if wav_proc.returncode == 0 and tmp_wav.exists() and tmp_wav.stat().st_size > 0:
+            audio_input = tmp_wav
+
+        model = _get_whisper_model()
+        segments, info = model.transcribe(
+            str(audio_input), word_timestamps=True, vad_filter=True, beam_size=1
+        )
+        duration = float(info.duration or 0)
+        words: list[Word] = []
+        last_pct = -1
+        for seg in segments:
+            for w in seg.words or []:
+                text = w.word.strip()
+                if text:
+                    words.append(Word(round(w.start, 3), round(w.end, 3), text))
+            if duration:
+                pct = 20 + int(35 * min(seg.end / duration, 1.0))
+                if pct != last_pct:
+                    _set_job(job_id, progress_percent=pct)
+                    last_pct = pct
+        if not words:
+            raise RuntimeError("No speech detected in this video.")
+        final_dur = duration or words[-1].end
+        _save_transcript_cache(cache_key, words, final_dur)
+        return words, final_dur
+    finally:
+        tmp_wav.unlink(missing_ok=True)
 
 
 # --------------------------------------------------------------------------- Gemini analysis
@@ -121,23 +264,36 @@ def _transcript_for_llm(words: list[Word]) -> str:
     return "\n".join(lines)
 
 
-def analyze_with_gemini(words: list[Word], n: int) -> list[ClipPlan]:
+def analyze_with_gemini(
+    words: list[Word],
+    n: int,
+    min_dur: float = MIN_CLIP_SECONDS,
+    max_dur: float = MAX_CLIP_SECONDS,
+    custom_prompt: str | None = None,
+) -> list[ClipPlan]:
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is not set in .env")
     client = genai.Client(api_key=GEMINI_API_KEY)
-    prompt = f"""You are an expert short-form video editor who creates viral YouTube Shorts.
+    focus_block = (
+        f"\nAdditional creator focus instructions: {custom_prompt.strip()}\n"
+        if custom_prompt and custom_prompt.strip()
+        else ""
+    )
+    prompt = f"""You are an expert short-form video editor who creates high-retention viral YouTube Shorts.
 Below is a timestamped transcript. Each line starts with [seconds] where that line begins.
 
 Select the {n + 2} best NON-OVERLAPPING moments to cut into Shorts.
 Rules:
-- Each clip must be between {MIN_CLIP_SECONDS:.0f} and {MAX_CLIP_SECONDS:.0f} seconds long.
-- It must open with a strong hook in the first 3 seconds and finish a complete thought or story arc.
+- Each clip must be between {min_dur:.0f} and {max_dur:.0f} seconds long.
+- It must open with a strong pattern-interrupt hook in the first 3 seconds and finish a complete thought, payoff, or loopable ending.
 - start_time and end_time are seconds in the original video and must align with transcript timestamps.
 - virality_score is an integer from 1 to 100.
-- hook_reason: one sentence on why the opening grabs attention.
+- hook_reason: one concise sentence on why the opening grabs retention.
+- hook_banner: 3 to 6 punchy words (max 42 characters, ALL CAPS) to flash on screen for the first 3 seconds (e.g. "THE MISTAKE 90% MAKE").
 - title: max 60 characters, curiosity-driven, honest (no false claims).
+- alt_titles: 2 distinct alternative title options (each max 60 characters) for A/B testing.
 - description: 2-3 sentence SEO-friendly description with natural keywords.
-- hashtags: 6 to 8 relevant hashtags, each starting with '#', no spaces inside a tag.
+- hashtags: 6 to 8 relevant hashtags, each starting with '#', no spaces inside a tag.{focus_block}
 
 TRANSCRIPT:
 {_transcript_for_llm(words)}
@@ -161,10 +317,17 @@ TRANSCRIPT:
     raise RuntimeError(f"Gemini analysis failed: {last_err}")
 
 
-def select_clips(plans: list[ClipPlan], words: list[Word], n: int) -> list[ClipPlan]:
-    """Snap to word boundaries, enforce 30-58s, drop overlaps, keep the top n by score."""
+def select_clips(
+    plans: list[ClipPlan],
+    words: list[Word],
+    n: int,
+    min_dur: float = MIN_CLIP_SECONDS,
+    max_dur: float = MAX_CLIP_SECONDS,
+) -> list[ClipPlan]:
+    """Snap to word boundaries, enforce [min_dur, max_dur], drop overlaps, keep top n by score."""
     starts = [w.start for w in words]
     ends = [w.end for w in words]
+    target_mid = (min_dur + max_dur) / 2.0
     chosen: list[ClipPlan] = []
 
     for p in sorted(plans, key=lambda c: c.virality_score, reverse=True):
@@ -174,26 +337,29 @@ def select_clips(plans: list[ClipPlan], words: list[Word], n: int) -> list[ClipP
         end = ends[ei]
         if end <= start:
             continue
-        if end - start > MAX_CLIP_SECONDS:
-            j = bisect_right(ends, start + MAX_CLIP_SECONDS) - 1
+        if end - start > max_dur:
+            j = bisect_right(ends, start + max_dur) - 1
             if j <= si:
                 continue
             end = ends[j]
-        elif end - start < MIN_CLIP_SECONDS:
-            j = bisect_right(ends, start + 45.0) - 1
+        elif end - start < min_dur:
+            j = bisect_right(ends, start + target_mid) - 1
             if j > si:
                 end = ends[j]
-        if not (MIN_CLIP_SECONDS <= end - start <= MAX_CLIP_SECONDS):
+        if not (min_dur <= end - start <= max_dur):
             continue
         if any(start < c.end_time and end > c.start_time for c in chosen):
             continue
+        alt_titles = [t.strip()[:60] for t in (p.alt_titles or []) if t and t.strip()][:2]
         chosen.append(
             ClipPlan(
                 start_time=start,
                 end_time=end,
                 virality_score=max(1, min(100, int(p.virality_score))),
                 hook_reason=p.hook_reason.strip(),
+                hook_banner=re.sub(r"\s+", " ", (p.hook_banner or "").strip())[:45].upper(),
                 title=p.title.strip()[:60],
+                alt_titles=alt_titles,
                 description=p.description.strip(),
                 hashtags=_normalize_tags(p.hashtags),
             )
@@ -201,28 +367,60 @@ def select_clips(plans: list[ClipPlan], words: list[Word], n: int) -> list[ClipP
         if len(chosen) == n:
             break
     if not chosen:
-        raise RuntimeError("Gemini returned no usable 30-58s clips for this video.")
+        raise RuntimeError(
+            f"Gemini returned no usable {min_dur:.0f}-{max_dur:.0f}s clips for this video."
+        )
     return chosen
 
 
 # --------------------------------------------------------------------------- ASS captions
-ASS_HEADER = """[Script Info]
-ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
-WrapStyle: 2
-ScaledBorderAndShadow: yes
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,96,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,9,3,2,60,60,420,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-
-WHITE = "&H00FFFFFF&"
-YELLOW = "&H0000FFFF&"
+ASS_STYLE_PRESETS = {
+    "bold_yellow": {
+        "font": "Arial",
+        "size": 94,
+        "primary": "&H00FFFFFF",
+        "accent": "&H0000EAFF&",
+        "base_color": "&H00FFFFFF&",
+        "outline_color": "&H00000000",
+        "back_color": "&H78000000",
+        "border_style": 1,
+        "outline": 10,
+        "shadow": 4,
+        "margin_v": 450,
+        "uppercase": True,
+        "max_words": 3,
+    },
+    "neon_green": {
+        "font": "Arial",
+        "size": 90,
+        "primary": "&H00FFFFFF",
+        "accent": "&H0048FF39&",
+        "base_color": "&H00FFFFFF&",
+        "outline_color": "&H00000000",
+        "back_color": "&HCC0B0E14",
+        "border_style": 3,
+        "outline": 14,
+        "shadow": 0,
+        "margin_v": 450,
+        "uppercase": True,
+        "max_words": 3,
+    },
+    "clean_white": {
+        "font": "Arial",
+        "size": 82,
+        "primary": "&H00FFFFFF",
+        "accent": "&H0099E6FF&",
+        "base_color": "&H00E8E8E8&",
+        "outline_color": "&H00101018",
+        "back_color": "&H64000000",
+        "border_style": 1,
+        "outline": 7,
+        "shadow": 3,
+        "margin_v": 440,
+        "uppercase": False,
+        "max_words": 4,
+    },
+}
 
 
 def _ass_time(t: float) -> str:
@@ -233,18 +431,20 @@ def _ass_time(t: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def _clean(text: str) -> str:
-    return re.sub(r"[{}\\]", "", text).upper()
+def _clean(text: str, uppercase: bool = True) -> str:
+    cleaned = re.sub(r"[{}\\]", "", text)
+    return cleaned.upper() if uppercase else cleaned
 
 
-def _group_words(words: list[Word]) -> list[list[Word]]:
+def _group_words(words: list[Word], max_words: int = 3) -> list[list[Word]]:
     groups: list[list[Word]] = []
     cur: list[Word] = []
+    char_limit = 20 if max_words <= 3 else 26
     for w in words:
         cur.append(w)
-        long_line = len(cur) >= 3 and sum(len(x.word) for x in cur) >= 22
-        sentence_end = len(cur) >= 3 and w.word.endswith((".", "?", "!", ","))
-        if len(cur) >= 4 or long_line or sentence_end:
+        long_line = len(cur) >= max(2, max_words - 1) and sum(len(x.word) for x in cur) >= char_limit
+        sentence_end = len(cur) >= 2 and w.word.endswith((".", "?", "!", ","))
+        if len(cur) >= max_words or long_line or sentence_end:
             groups.append(cur)
             cur = []
     if cur:
@@ -252,63 +452,197 @@ def _group_words(words: list[Word]) -> list[list[Word]]:
     return groups
 
 
-def build_ass(words: list[Word], clip_start: float, clip_end: float) -> str:
-    local = [
-        Word(w.start - clip_start, min(w.end, clip_end) - clip_start, w.word)
-        for w in words
-        if w.start >= clip_start - 0.01 and w.end <= clip_end + 0.05
+def build_ass(
+    words: list[Word],
+    clip_start: float,
+    clip_end: float,
+    caption_style: str = "bold_yellow",
+    hook_overlay: bool = True,
+    hook_banner: str = "",
+) -> str | None:
+    show_captions = caption_style != "none"
+    banner_text = _clean(hook_banner.strip(), uppercase=True) if (hook_overlay and hook_banner.strip()) else ""
+    if not show_captions and not banner_text:
+        return None
+
+    preset = ASS_STYLE_PRESETS.get(caption_style, ASS_STYLE_PRESETS["bold_yellow"])
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "PlayResX: 1080",
+        "PlayResY: 1920",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        (
+            f"Style: Default,{preset['font']},{preset['size']},{preset['primary']},&H00FFFFFF,"
+            f"{preset['outline_color']},{preset['back_color']},-1,0,0,0,100,100,0,0,"
+            f"{preset['border_style']},{preset['outline']},{preset['shadow']},2,70,70,{preset['margin_v']},1"
+        ),
+        "Style: Hook,Arial,62,&H00FFFFFF,&H00FFFFFF,&H000D0F17,&HD90D0F17,-1,0,0,0,100,100,1,0,3,18,0,8,80,80,185,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
-    lines = [ASS_HEADER]
-    for group in _group_words(local):
-        for i, active in enumerate(group):
-            start = max(active.start, 0.0)
-            if i + 1 < len(group):
-                end = min(group[i + 1].start, active.end + 0.35)
-            else:
-                end = active.end + 0.15
-            if end <= start + 0.02:
-                end = start + 0.05
-            parts = []
-            for j, w in enumerate(group):
-                text = _clean(w.word)
-                if j == i:
-                    parts.append(
-                        "{\\c" + YELLOW + "\\fscx108\\fscy108}" + text
-                        + "{\\c" + WHITE + "\\fscx100\\fscy100}"
-                    )
+
+    if banner_text:
+        banner_end = min(3.2, max(1.2, clip_end - clip_start))
+        lines.append(
+            f"Dialogue: 1,0:00:00.10,{_ass_time(banner_end)},Hook,,0,0,0,,{{\\fad(120,200)}}{banner_text}"
+        )
+
+    if show_captions:
+        local = [
+            Word(w.start - clip_start, min(w.end, clip_end) - clip_start, w.word)
+            for w in words
+            if w.start >= clip_start - 0.01 and w.end <= clip_end + 0.05
+        ]
+        accent = preset["accent"]
+        base_color = preset["base_color"]
+        uppercase = bool(preset["uppercase"])
+        for group in _group_words(local, max_words=int(preset["max_words"])):
+            for i, active in enumerate(group):
+                start = max(active.start, 0.0)
+                if i + 1 < len(group):
+                    end = min(group[i + 1].start, active.end + 0.35)
                 else:
-                    parts.append(text)
-            lines.append(
-                f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{' '.join(parts)}"
-            )
+                    end = active.end + 0.15
+                if end <= start + 0.02:
+                    end = start + 0.05
+                parts = []
+                for j, w in enumerate(group):
+                    text = _clean(w.word, uppercase=uppercase)
+                    if j == i:
+                        parts.append(
+                            "{\\c" + accent + "\\fscx110\\fscy110}" + text
+                            + "{\\c" + base_color + "\\fscx100\\fscy100}"
+                        )
+                    else:
+                        parts.append(text)
+                lines.append(
+                    f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{' '.join(parts)}"
+                )
     return "\n".join(lines) + "\n"
 
 
 # --------------------------------------------------------------------------- ffmpeg render
-def render_clip(src: Path, ass_name: str, start: float, end: float, out: Path, mode: str) -> None:
-    sub = f"subtitles={ass_name}"  # relative name; ffmpeg runs with cwd=SUBS_DIR (no path escaping)
+def _run_ffmpeg(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=SUBS_DIR, capture_output=True, text=True)
+
+
+def render_clip(
+    src: Path,
+    ass_name: str | None,
+    start: float,
+    end: float,
+    out: Path,
+    mode: str,
+) -> None:
+    sub_suffix = f",subtitles={ass_name}" if ass_name else ""
+    has_audio = _has_audio_stream(src)
+
     if mode == "blurred_background":
+        # Downscale first before blurring: visually smoother & ~10x faster than 1080p boxblur
         fc = (
             "[0:v]split=2[bg][fg];"
-            "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=40:6[b];"
-            "[fg]scale=1080:-2[f];"
-            f"[b][f]overlay=(W-w)/2:(H-h)/2,{sub},format=yuv420p[v]"
+            "[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
+            "boxblur=10:2,scale=1080:1920:flags=bilinear[b];"
+            "[fg]scale=1080:-2:flags=lanczos[f];"
+            f"[b][f]overlay=(W-w)/2:(H-h)/2{sub_suffix},format=yuv420p[v]"
         )
-        video_args = ["-filter_complex", fc, "-map", "[v]", "-map", "0:a:0?"]
+        video_args = ["-filter_complex", fc, "-map", "[v]"]
+        if has_audio:
+            video_args += ["-map", "0:a:0"]
     else:
-        vf = f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,{sub},format=yuv420p"
+        vf = (
+            "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop=1080:1920{sub_suffix},format=yuv420p"
+        )
         video_args = ["-vf", vf]
+        if not has_audio:
+            video_args += ["-an"]
 
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{end - start:.3f}",
-        *video_args,
-        "-c:v", "libx264", "-crf", "20", "-preset", "fast",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out),
-    ]
-    proc = subprocess.run(cmd, cwd=SUBS_DIR, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {proc.stderr.strip()[-800:]}")
+    audio_args = (
+        ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k"]
+        if has_audio
+        else []
+    )
+
+    sw_codec = ["-c:v", "libx264", "-crf", "19", "-preset", "veryfast"]
+    hw_codec = ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M", "-allow_sw", "1"]
+
+    codec_choices = [hw_codec, sw_codec] if _supports_videotoolbox() else [sw_codec]
+    last_err = ""
+    for codec_args in codec_choices:
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{end - start:.3f}",
+            *video_args,
+            *codec_args,
+            *audio_args,
+            "-movflags", "+faststart", str(out),
+        ]
+        proc = _run_ffmpeg(cmd)
+        if proc.returncode == 0 and out.exists():
+            return
+        last_err = proc.stderr.strip()[-800:]
+        log.warning("ffmpeg attempt with %s failed: %s", codec_args[1], last_err)
+
+    raise RuntimeError(f"ffmpeg failed: {last_err}")
+
+
+def rerender_single_clip(clip_id: int) -> Clip:
+    """Re-cut and re-burn captions for an existing clip using cached raw media & transcript."""
+    with SessionLocal() as db:
+        clip = db.get(Clip, clip_id)
+        if clip is None:
+            raise ValueError("Clip not found")
+        job = db.get(Job, clip.job_id)
+        if job is None:
+            raise ValueError("Parent job not found")
+        cache_key = get_job_cache_key(job)
+        raw_path = resolve_raw_video_path(job)
+        if raw_path is None:
+            raise FileNotFoundError(
+                "Source video file is no longer in raw cache; cannot re-render this clip."
+            )
+        start, end = clip.start_time, clip.end_time
+        caption_style = clip.caption_style
+        framing_mode = clip.framing_mode
+        hook_overlay = clip.hook_overlay
+        hook_banner = clip.hook_banner
+        job_id = job.id
+
+    cached = load_cached_transcript(cache_key)
+    words = cached[0] if cached is not None else []
+    ass_name: str | None = None
+    ass_content = build_ass(
+        words, start, end,
+        caption_style=caption_style,
+        hook_overlay=hook_overlay,
+        hook_banner=hook_banner,
+    )
+    ass_path = SUBS_DIR / f"clip_{clip_id}.ass"
+    if ass_content is not None:
+        ass_path.write_text(ass_content, encoding="utf-8")
+        ass_name = ass_path.name
+    else:
+        ass_path.unlink(missing_ok=True)
+
+    out = CLIPS_DIR / f"{job_id}_{clip_id}.mp4"
+    render_clip(raw_path, ass_name, start, end, out, framing_mode)
+
+    with SessionLocal() as db:
+        db_clip = db.get(Clip, clip_id)
+        if db_clip is None:
+            raise ValueError("Clip was deleted during re-render")
+        db_clip.output_path = f"storage/clips/{out.name}"
+        db_clip.render_version = (db_clip.render_version or 1) + 1
+        db.commit()
+        db.refresh(db_clip)
+        return db_clip
 
 
 # --------------------------------------------------------------------------- orchestration
@@ -321,29 +655,101 @@ def run_pipeline(job_id: int) -> None:
             _set_job(job_id, status="failed", error_message=str(exc)[:2000])
 
 
+def _render_one_job_clip(
+    job_id: int,
+    clip_id: int,
+    video: Path,
+    words: list[Word],
+    mode: str,
+    caption_style: str,
+    hook_overlay: bool,
+) -> int:
+    with SessionLocal() as db:
+        clip = db.get(Clip, clip_id)
+        if clip is None:
+            raise RuntimeError(f"Clip {clip_id} disappeared")
+        start, end, hook_banner = clip.start_time, clip.end_time, clip.hook_banner
+
+    ass_name: str | None = None
+    ass_content = build_ass(
+        words, start, end,
+        caption_style=caption_style,
+        hook_overlay=hook_overlay,
+        hook_banner=hook_banner,
+    )
+    ass_path = SUBS_DIR / f"clip_{clip_id}.ass"
+    if ass_content is not None:
+        ass_path.write_text(ass_content, encoding="utf-8")
+        ass_name = ass_path.name
+    else:
+        ass_path.unlink(missing_ok=True)
+
+    out = CLIPS_DIR / f"{job_id}_{clip_id}.mp4"
+    render_clip(video, ass_name, start, end, out, mode)
+    with SessionLocal() as db:
+        db.query(Clip).filter(Clip.id == clip_id).update(
+            {"output_path": f"storage/clips/{out.name}"}
+        )
+        db.commit()
+    return clip_id
+
+
 def _run(job_id: int) -> None:
     with SessionLocal() as db:
         job = db.get(Job, job_id)
-        url, n, mode, auto = job.youtube_url, job.clip_count, job.framing_mode, job.auto_schedule
+        if job is None:
+            return
+        url = job.youtube_url
+        n = job.clip_count
+        mode = job.framing_mode
+        caption_style = job.caption_style or "bold_yellow"
+        hook_overlay = bool(job.hook_overlay)
+        custom_prompt = job.custom_prompt
+        min_dur = float(job.min_duration or MIN_CLIP_SECONDS)
+        max_dur = float(job.max_duration or MAX_CLIP_SECONDS)
+        auto = job.auto_schedule
+        cache_key = get_job_cache_key(job)
+        existing_local = resolve_raw_video_path(job) if url.startswith("local://") else None
 
     _set_job(job_id, status="downloading", progress_percent=5, error_message=None)
-    title, video = download_video(url, job_id)
-    _set_job(job_id, video_title=title[:500], progress_percent=20)
+    if existing_local is not None:
+        video = existing_local
+        _set_job(job_id, progress_percent=20)
+    else:
+        title, video = download_video(url, job_id, cache_key)
+        _set_job(job_id, video_title=title[:500], progress_percent=20)
 
     _set_job(job_id, status="transcribing", progress_percent=20)
-    words, _duration = transcribe(video, job_id)
+    words, _duration = transcribe(video, job_id, cache_key)
 
     _set_job(job_id, status="analyzing", progress_percent=57)
-    plans = select_clips(analyze_with_gemini(words, n), words, n)
+    plans = select_clips(
+        analyze_with_gemini(words, n, min_dur=min_dur, max_dur=max_dur, custom_prompt=custom_prompt),
+        words,
+        n,
+        min_dur=min_dur,
+        max_dur=max_dur,
+    )
     _set_job(job_id, progress_percent=65)
 
     with SessionLocal() as db:
         db.query(Clip).filter(Clip.job_id == job_id).delete()
         rows = [
             Clip(
-                job_id=job_id, start_time=p.start_time, end_time=p.end_time,
-                virality_score=p.virality_score, hook_reason=p.hook_reason, title=p.title,
-                description=p.description, hashtags=p.hashtags, upload_status="pending",
+                job_id=job_id,
+                start_time=p.start_time,
+                end_time=p.end_time,
+                virality_score=p.virality_score,
+                hook_reason=p.hook_reason,
+                hook_banner=p.hook_banner,
+                title=p.title,
+                alt_titles=p.alt_titles,
+                description=p.description,
+                hashtags=p.hashtags,
+                caption_style=caption_style,
+                framing_mode=mode,
+                hook_overlay=hook_overlay,
+                upload_status="pending",
             )
             for p in plans
         ]
@@ -353,28 +759,28 @@ def _run(job_id: int) -> None:
 
     _set_job(job_id, status="rendering", progress_percent=65)
     rendered: list[int] = []
-    for idx, clip_id in enumerate(clip_ids):
-        with SessionLocal() as db:
-            clip = db.get(Clip, clip_id)
-            start, end = clip.start_time, clip.end_time
-        ass_name = f"clip_{clip_id}.ass"
-        (SUBS_DIR / ass_name).write_text(build_ass(words, start, end), encoding="utf-8")
-        out = CLIPS_DIR / f"{job_id}_{clip_id}.mp4"
-        try:
-            render_clip(video, ass_name, start, end, out, mode)
-        except Exception:
-            log.exception("Render failed for clip %s", clip_id)
-            with SessionLocal() as db:
-                db.query(Clip).filter(Clip.id == clip_id).delete()
-                db.commit()
-            continue
-        with SessionLocal() as db:
-            db.query(Clip).filter(Clip.id == clip_id).update(
-                {"output_path": f"storage/clips/{out.name}"}
-            )
-            db.commit()
-        rendered.append(clip_id)
-        _set_job(job_id, progress_percent=65 + int(35 * (idx + 1) / len(clip_ids)))
+    workers = min(MAX_RENDER_WORKERS, max(1, len(clip_ids)))
+    done_count = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(
+                _render_one_job_clip,
+                job_id, cid, video, words, mode, caption_style, hook_overlay,
+            ): cid
+            for cid in clip_ids
+        }
+        for fut in as_completed(futures):
+            cid = futures[fut]
+            done_count += 1
+            try:
+                fut.result()
+                rendered.append(cid)
+            except Exception:
+                log.exception("Render failed for clip %s", cid)
+                with SessionLocal() as db:
+                    db.query(Clip).filter(Clip.id == cid).delete()
+                    db.commit()
+            _set_job(job_id, progress_percent=65 + int(35 * done_count / len(clip_ids)))
 
     if not rendered:
         raise RuntimeError("All clip renders failed. Check that ffmpeg has libass (brew install ffmpeg).")

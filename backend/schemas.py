@@ -1,15 +1,29 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 from utils import iso_utc
+
+CAPTION_STYLE_PATTERN = "^(bold_yellow|neon_green|clean_white|none)$"
+FRAMING_MODE_PATTERN = "^(center_crop|blurred_background)$"
 
 
 class JobCreate(BaseModel):
     youtube_url: str
     clip_count: int = Field(default=3, ge=1, le=5)
-    framing_mode: str = Field(default="center_crop", pattern="^(center_crop|blurred_background)$")
+    framing_mode: str = Field(default="center_crop", pattern=FRAMING_MODE_PATTERN)
+    caption_style: str = Field(default="bold_yellow", pattern=CAPTION_STYLE_PATTERN)
+    hook_overlay: bool = True
+    custom_prompt: str | None = Field(default=None, max_length=400)
+    min_duration: float = Field(default=30.0, ge=10.0, le=50.0)
+    max_duration: float = Field(default=58.0, ge=15.0, le=59.0)
     auto_schedule: bool = False
+
+    @model_validator(mode="after")
+    def _validate_duration_bounds(self):
+        if self.max_duration < self.min_duration + 5.0:
+            raise ValueError("max_duration must be at least 5 seconds greater than min_duration.")
+        return self
 
 
 class ClipOut(BaseModel):
@@ -21,9 +35,15 @@ class ClipOut(BaseModel):
     end_time: float
     virality_score: int
     hook_reason: str
+    hook_banner: str = ""
     title: str
+    alt_titles: list[str] = []
     description: str
     hashtags: list[str]
+    caption_style: str = "bold_yellow"
+    framing_mode: str = "center_crop"
+    hook_overlay: bool = True
+    render_version: int = 1
     output_path: str | None
     video_url: str | None
     scheduled_publish_at: datetime | None
@@ -40,6 +60,7 @@ class JobOut(BaseModel):
 
     id: int
     youtube_url: str
+    source_video_id: str | None = None
     video_title: str | None
     status: str
     progress_percent: int
@@ -47,6 +68,11 @@ class JobOut(BaseModel):
     auto_schedule: bool
     clip_count: int
     framing_mode: str
+    caption_style: str = "bold_yellow"
+    hook_overlay: bool = True
+    custom_prompt: str | None = None
+    min_duration: float = 30.0
+    max_duration: float = 58.0
     created_at: datetime
     clips: list[ClipOut] = []
 
@@ -59,6 +85,7 @@ class ClipUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=60)
     description: str | None = None
     hashtags: list[str] | None = None
+    hook_banner: str | None = Field(default=None, max_length=80)
     scheduled_publish_at: datetime | None = None
 
     @field_validator("hashtags")
@@ -77,5 +104,31 @@ class ClipUpdate(BaseModel):
         return out
 
 
+class ClipRerenderRequest(BaseModel):
+    start_time: float | None = Field(default=None, ge=0.0)
+    end_time: float | None = Field(default=None, gt=0.0)
+    caption_style: str | None = Field(default=None, pattern=CAPTION_STYLE_PATTERN)
+    framing_mode: str | None = Field(default=None, pattern=FRAMING_MODE_PATTERN)
+    hook_overlay: bool | None = None
+    hook_banner: str | None = Field(default=None, max_length=80)
+
+
 class BatchScheduleRequest(BaseModel):
     clip_ids: list[int] = Field(min_length=1)
+
+
+class ScheduleClipRequest(BaseModel):
+    publish_now: bool = False
+
+
+class ScheduleClipOut(ClipOut):
+    job_video_title: str | None = None
+    job_youtube_url: str = ""
+
+
+class StorageStatsOut(BaseModel):
+    raw_files: int
+    raw_bytes: int
+    clip_files: int
+    clip_bytes: int
+    transcript_files: int

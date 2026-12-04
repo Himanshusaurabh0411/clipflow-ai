@@ -5,6 +5,7 @@ from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, Stri
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database import Base
+from utils import utc_now_naive
 
 JOB_STATUSES = (
     "queued", "downloading", "transcribing", "analyzing", "rendering", "completed", "failed",
@@ -17,6 +18,7 @@ class Job(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     youtube_url: Mapped[str] = mapped_column(String(500))
+    source_video_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     video_title: Mapped[str | None] = mapped_column(String(500), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="queued")
     progress_percent: Mapped[int] = mapped_column(Integer, default=0)
@@ -24,7 +26,12 @@ class Job(Base):
     auto_schedule: Mapped[bool] = mapped_column(Boolean, default=False)
     clip_count: Mapped[int] = mapped_column(Integer, default=3)
     framing_mode: Mapped[str] = mapped_column(String(30), default="center_crop")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    caption_style: Mapped[str] = mapped_column(String(30), default="bold_yellow")
+    hook_overlay: Mapped[bool] = mapped_column(Boolean, default=True)
+    custom_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    min_duration: Mapped[float] = mapped_column(Float, default=30.0)
+    max_duration: Mapped[float] = mapped_column(Float, default=58.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive)
 
     clips: Mapped[list["Clip"]] = relationship(
         back_populates="job", cascade="all, delete-orphan", order_by="Clip.id"
@@ -40,9 +47,15 @@ class Clip(Base):
     end_time: Mapped[float] = mapped_column(Float)
     virality_score: Mapped[int] = mapped_column(Integer, default=50)
     hook_reason: Mapped[str] = mapped_column(Text, default="")
+    hook_banner: Mapped[str] = mapped_column(String(80), default="")
     title: Mapped[str] = mapped_column(String(60))
+    alt_titles: Mapped[list] = mapped_column(JSON, default=list)
     description: Mapped[str] = mapped_column(Text, default="")
     hashtags: Mapped[list] = mapped_column(JSON, default=list)
+    caption_style: Mapped[str] = mapped_column(String(30), default="bold_yellow")
+    framing_mode: Mapped[str] = mapped_column(String(30), default="center_crop")
+    hook_overlay: Mapped[bool] = mapped_column(Boolean, default=True)
+    render_version: Mapped[int] = mapped_column(Integer, default=1)
     output_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     scheduled_publish_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # naive UTC
     youtube_video_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
@@ -52,4 +65,6 @@ class Clip(Base):
 
     @property
     def video_url(self) -> str | None:
-        return f"/media/clips/{Path(self.output_path).name}" if self.output_path else None
+        if not self.output_path:
+            return None
+        return f"/media/clips/{Path(self.output_path).name}?v={self.render_version or 1}"

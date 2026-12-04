@@ -15,7 +15,7 @@ from config import (
 )
 from database import SessionLocal
 from models import Clip, Job
-from utils import iso_utc
+from utils import iso_utc, utc_now_naive
 
 log = logging.getLogger("clipflow.youtube")
 
@@ -137,7 +137,7 @@ def next_peak_slots(taken: set[datetime], count: int) -> list[datetime]:
 def assign_peak_slots(db, clip_ids: list[int], force: bool = False) -> None:
     """Give clips without a valid future time the next free peak slots (in order)."""
     clips = db.query(Clip).filter(Clip.id.in_(clip_ids)).order_by(Clip.id).all()
-    now_utc = datetime.utcnow() + timedelta(minutes=MIN_LEAD_MINUTES)
+    now_utc = utc_now_naive() + timedelta(minutes=MIN_LEAD_MINUTES)
     needing = [c for c in clips if force or c.scheduled_publish_at is None or c.scheduled_publish_at < now_utc]
     if not needing:
         return
@@ -154,13 +154,20 @@ def assign_peak_slots(db, clip_ids: list[int], force: bool = False) -> None:
 
 
 # --------------------------------------------------------------------------- upload
-def _upload_one(creds: Credentials, clip: Clip) -> str:
+def _upload_one(creds: Credentials, clip: Clip, publish_now: bool = False) -> str:
     youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
     tags = [h.lstrip("#") for h in (clip.hashtags or [])]
     hashtag_line = " ".join(h if h.startswith("#") else f"#{h}" for h in (clip.hashtags or []))
     description = f"{clip.description.strip()}\n\n{hashtag_line}".strip()
     if "#shorts" not in description.lower():
         description += " #Shorts"
+
+    status_body: dict = {"selfDeclaredMadeForKids": False}
+    if publish_now:
+        status_body["privacyStatus"] = "public"
+    else:
+        status_body["privacyStatus"] = "private"
+        status_body["publishAt"] = iso_utc(clip.scheduled_publish_at)
 
     body = {
         "snippet": {
@@ -169,11 +176,7 @@ def _upload_one(creds: Credentials, clip: Clip) -> str:
             "tags": tags,
             "categoryId": "22",
         },
-        "status": {
-            "privacyStatus": "private",
-            "publishAt": iso_utc(clip.scheduled_publish_at),
-            "selfDeclaredMadeForKids": False,
-        },
+        "status": status_body,
     }
     media = MediaFileUpload(
         str(BASE_DIR / clip.output_path), mimetype="video/mp4",
@@ -186,8 +189,8 @@ def _upload_one(creds: Credentials, clip: Clip) -> str:
     return response["id"]
 
 
-def schedule_clips(clip_ids: list[int]) -> None:
-    """Upload clips to YouTube as private + publishAt. Runs in a background thread."""
+def schedule_clips(clip_ids: list[int], publish_now: bool = False) -> None:
+    """Upload clips to YouTube (scheduled private+publishAt, or immediate public). Runs in background thread."""
     with _upload_lock:
         creds = get_credentials()
         for clip_id in clip_ids:
@@ -201,10 +204,13 @@ def schedule_clips(clip_ids: list[int]) -> None:
                         raise RuntimeError("YouTube is not connected.")
                     if not clip.output_path:
                         raise RuntimeError("Clip has not been rendered.")
-                    assign_peak_slots(db, [clip_id])
-                    db.refresh(clip)
-                    clip.youtube_video_id = _upload_one(creds, clip)
-                    clip.upload_status = "scheduled"
+                    if not publish_now:
+                        assign_peak_slots(db, [clip_id])
+                        db.refresh(clip)
+                    else:
+                        clip.scheduled_publish_at = utc_now_naive()
+                    clip.youtube_video_id = _upload_one(creds, clip, publish_now=publish_now)
+                    clip.upload_status = "uploaded" if publish_now else "scheduled"
                     db.commit()
                 except Exception as exc:
                     log.exception("Upload failed for clip %s", clip_id)

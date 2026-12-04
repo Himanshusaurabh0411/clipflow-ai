@@ -9,12 +9,14 @@ import {
   FileAudio,
   Film,
   Loader2,
+  RotateCw,
   XCircle,
 } from "lucide-react";
 import type { Job, JobStatus } from "@/lib/types";
 
 interface JobTrackerProps {
   job: Job;
+  onRetryJob: (jobId: number) => void;
 }
 
 const PIPELINE_STEPS: {
@@ -30,7 +32,14 @@ const PIPELINE_STEPS: {
   { key: "completed", label: "Completed", Icon: CheckCircle2 },
 ];
 
-export function JobTracker({ job }: JobTrackerProps) {
+const CAPTION_LABELS: Record<string, string> = {
+  bold_yellow: "Bold Yellow",
+  neon_green: "Neon Box",
+  clean_white: "Clean White",
+  none: "No Captions",
+};
+
+export function JobTracker({ job, onRetryJob }: JobTrackerProps) {
   const isFailed = job.status === "failed";
   const isCompleted = job.status === "completed";
   const activeStepIdx = isFailed
@@ -63,8 +72,17 @@ export function JobTracker({ job }: JobTrackerProps) {
               {job.clip_count} {job.clip_count === 1 ? "clip" : "clips"} ·{" "}
               {job.framing_mode === "blurred_background"
                 ? "Blurred BG"
-                : "Center Crop"}
+                : "Center Crop"}{" "}
+              · {CAPTION_LABELS[job.caption_style] || "Bold Yellow"}
             </span>
+            <span className="rounded-md border border-zinc-800 bg-[#08090d] px-2 py-0.5 text-[11px] text-zinc-400">
+              {Math.round(job.min_duration || 30)}–{Math.round(job.max_duration || 58)}s
+            </span>
+            {job.hook_overlay && (
+              <span className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
+                3s Hook Banner
+              </span>
+            )}
             {job.auto_schedule && (
               <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
                 Auto-Pilot
@@ -78,10 +96,20 @@ export function JobTracker({ job }: JobTrackerProps) {
 
         <div className="flex items-center gap-2">
           {isFailed ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-red-500/30 bg-red-500/10 px-3 py-1 text-xs font-semibold text-red-300">
-              <XCircle className="h-3.5 w-3.5" />
-              Failed
-            </span>
+            <>
+              <button
+                type="button"
+                onClick={() => onRetryJob(job.id)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/20"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                Retry
+              </button>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-red-500/30 bg-red-500/10 px-3 py-1 text-xs font-semibold text-red-300">
+                <XCircle className="h-3.5 w-3.5" />
+                Failed
+              </span>
+            </>
           ) : isCompleted ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-semibold text-emerald-300">
               <CheckCircle2 className="h-3.5 w-3.5" />

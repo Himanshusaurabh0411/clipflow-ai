@@ -15,7 +15,8 @@ STORAGE_DIR = BASE_DIR / "storage"
 RAW_DIR = STORAGE_DIR / "raw"
 CLIPS_DIR = STORAGE_DIR / "clips"
 SUBS_DIR = STORAGE_DIR / "subs"
-for _d in (RAW_DIR, CLIPS_DIR, SUBS_DIR):
+TRANSCRIPTS_DIR = STORAGE_DIR / "transcripts"
+for _d in (RAW_DIR, CLIPS_DIR, SUBS_DIR, TRANSCRIPTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 DATABASE_URL = f"sqlite:///{BASE_DIR / 'clipflow.db'}"
@@ -39,3 +40,5 @@ YOUTUBE_SCOPES = [
 
 MIN_CLIP_SECONDS = 30.0
 MAX_CLIP_SECONDS = 58.0
+MAX_RENDER_WORKERS = max(1, min(4, int(os.getenv("MAX_RENDER_WORKERS", "3"))))
+CAPTION_STYLES = ("bold_yellow", "neon_green", "clean_white", "none")
