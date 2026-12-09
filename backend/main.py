@@ -13,7 +13,10 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 import youtube_service as yt
-from config import BASE_DIR, CLIPS_DIR, FRONTEND_URL, RAW_DIR, SUBS_DIR, TRANSCRIPTS_DIR
+from config import (
+    CLIPS_DIR, CORS_ORIGINS, FRONTEND_URL, RAW_DIR, SUBS_DIR,
+    TRANSCRIPTS_DIR, YOUTUBE_REDIRECT_URI, resolve_clip_path,
+)
 from database import SessionLocal, get_db, init_db
 from models import Clip, Job
 from pipeline import get_job_cache_key, rerender_single_clip, run_pipeline
@@ -43,9 +46,17 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="ClipFlow AI", lifespan=lifespan)
+_allowed_origins = list({
+    FRONTEND_URL,
+    "https://clipflow-ai-ten.vercel.app",
+    "https://clipflow-ai-dopa18.vercel.app",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    *CORS_ORIGINS,
+})
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[FRONTEND_URL, "http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -179,8 +190,9 @@ def delete_job(job_id: int, db: Session = Depends(get_db)):
 
     cache_key = get_job_cache_key(job)
     for clip in job.clips:
-        if clip.output_path:
-            (BASE_DIR / clip.output_path).unlink(missing_ok=True)
+        clip_path = resolve_clip_path(clip.output_path)
+        if clip_path is not None:
+            clip_path.unlink(missing_ok=True)
         (SUBS_DIR / f"clip_{clip.id}.ass").unlink(missing_ok=True)
 
     other_refs = (
@@ -275,7 +287,8 @@ def _queue_schedule(
     for c in clips:
         if c.upload_status in ("scheduled", "uploaded"):
             continue
-        if not c.output_path or not (BASE_DIR / c.output_path).exists():
+        clip_path = resolve_clip_path(c.output_path)
+        if clip_path is None or not clip_path.exists():
             raise HTTPException(409, f"Clip {c.id} has no rendered video file.")
         todo.append(c.id)
     if todo:
@@ -373,7 +386,10 @@ def youtube_callback(request: Request, state: str | None = None, error: str | No
     if error or not state:
         return RedirectResponse(f"{FRONTEND_URL}/?youtube=error")
     try:
-        yt.finish_login(state, str(request.url))
+        callback_url = str(request.url)
+        if YOUTUBE_REDIRECT_URI.startswith("https://") and callback_url.startswith("http://"):
+            callback_url = "https://" + callback_url[len("http://"):]
+        yt.finish_login(state, callback_url)
     except Exception as exc:
         logging.getLogger("clipflow").exception("OAuth callback failed: %s", exc)
         return RedirectResponse(f"{FRONTEND_URL}/?youtube=error")

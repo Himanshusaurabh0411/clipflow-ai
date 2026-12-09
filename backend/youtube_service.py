@@ -1,4 +1,5 @@
 """YouTube OAuth, peak-time slot engine, and scheduled uploads."""
+import json
 import logging
 import threading
 from datetime import datetime, time, timedelta, timezone
@@ -11,7 +12,8 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
 from config import (
-    BASE_DIR, CLIENT_SECRETS_FILE, TOKEN_FILE, YOUTUBE_REDIRECT_URI, YOUTUBE_SCOPES,
+    CLIENT_SECRETS_FILE, GOOGLE_CLIENT_SECRETS_JSON, TOKEN_FILE,
+    YOUTUBE_REDIRECT_URI, YOUTUBE_SCOPES, resolve_clip_path,
 )
 from database import SessionLocal
 from models import Clip, Job
@@ -30,12 +32,20 @@ _channel_cache: dict[str, dict[str, str | None]] = {}
 
 # --------------------------------------------------------------------------- OAuth
 def has_client_secrets() -> bool:
-    return CLIENT_SECRETS_FILE.exists()
+    return CLIENT_SECRETS_FILE.exists() or bool(GOOGLE_CLIENT_SECRETS_JSON)
 
 
 def _new_flow() -> Flow:
-    if not has_client_secrets():
-        raise FileNotFoundError(f"Missing {CLIENT_SECRETS_FILE}. Download OAuth credentials from Google Cloud.")
+    if GOOGLE_CLIENT_SECRETS_JSON:
+        return Flow.from_client_config(
+            json.loads(GOOGLE_CLIENT_SECRETS_JSON),
+            scopes=YOUTUBE_SCOPES,
+            redirect_uri=YOUTUBE_REDIRECT_URI,
+        )
+    if not CLIENT_SECRETS_FILE.exists():
+        raise FileNotFoundError(
+            f"Missing {CLIENT_SECRETS_FILE} (or GOOGLE_CLIENT_SECRETS_JSON env var)."
+        )
     return Flow.from_client_secrets_file(
         str(CLIENT_SECRETS_FILE), scopes=YOUTUBE_SCOPES, redirect_uri=YOUTUBE_REDIRECT_URI
     )
@@ -178,8 +188,11 @@ def _upload_one(creds: Credentials, clip: Clip, publish_now: bool = False) -> st
         },
         "status": status_body,
     }
+    clip_path = resolve_clip_path(clip.output_path)
+    if clip_path is None or not clip_path.exists():
+        raise RuntimeError("Rendered clip file is missing.")
     media = MediaFileUpload(
-        str(BASE_DIR / clip.output_path), mimetype="video/mp4",
+        str(clip_path), mimetype="video/mp4",
         chunksize=8 * 1024 * 1024, resumable=True,
     )
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
