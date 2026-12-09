@@ -40,8 +40,9 @@ GEMINI_API_KEYS = _parse_api_keys(
     os.getenv("GEMINI_API_KEYS", ""),
 )
 GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
+_on_railway = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID"))
 GEMINI_MODEL = "gemini-2.5-flash"
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base" if _on_railway else "small")
 
 _railway_domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
 _default_backend = f"https://{_railway_domain}" if _railway_domain else "http://localhost:8000"
@@ -78,7 +79,9 @@ YOUTUBE_SCOPES = [
 
 MIN_CLIP_SECONDS = 30.0
 MAX_CLIP_SECONDS = 58.0
-MAX_RENDER_WORKERS = max(1, min(4, int(os.getenv("MAX_RENDER_WORKERS", "3"))))
+MAX_RENDER_WORKERS = max(
+    1, min(4, int(os.getenv("MAX_RENDER_WORKERS", "2" if _on_railway else "3")))
+)
 CAPTION_STYLES = ("bold_yellow", "neon_green", "clean_white", "none")
 
 
