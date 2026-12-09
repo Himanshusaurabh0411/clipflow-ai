@@ -25,12 +25,28 @@ for _d in (RAW_DIR, CLIPS_DIR, SUBS_DIR, TRANSCRIPTS_DIR):
 
 DATABASE_URL = os.getenv("DATABASE_URL") or f"sqlite:///{DATA_DIR / 'clipflow.db'}"
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+def _parse_api_keys(*raw_values: str) -> list[str]:
+    keys: list[str] = []
+    for raw in raw_values:
+        for part in raw.split(","):
+            key = part.strip()
+            if key and key not in keys:
+                keys.append(key)
+    return keys
+
+
+GEMINI_API_KEYS = _parse_api_keys(
+    os.getenv("GEMINI_API_KEY", ""),
+    os.getenv("GEMINI_API_KEYS", ""),
+)
+GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
 GEMINI_MODEL = "gemini-2.5-flash"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
 
+_railway_domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+_default_backend = f"https://{_railway_domain}" if _railway_domain else "http://localhost:8000"
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
-BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
+BACKEND_URL = os.getenv("BACKEND_URL", _default_backend).rstrip("/")
 CORS_ORIGINS = [
     o.strip().rstrip("/")
     for o in os.getenv("CORS_ORIGINS", "").split(",")
@@ -38,7 +54,19 @@ CORS_ORIGINS = [
 ]
 
 CLIENT_SECRETS_FILE = BASE_DIR / "client_secrets.json"
-GOOGLE_CLIENT_SECRETS_JSON = os.getenv("GOOGLE_CLIENT_SECRETS_JSON", "").strip()
+GOOGLE_CLIENT_SECRETS_JSON = next(
+    (
+        os.getenv(name, "").strip()
+        for name in (
+            "GOOGLE_CLIENT_SECRETS_JSON",
+            "CLIENT_SECRETS_JSON",
+            "YOUTUBE_CLIENT_SECRETS_JSON",
+            "SECRETS_JSON",
+        )
+        if os.getenv(name, "").strip()
+    ),
+    "",
+)
 TOKEN_FILE = DATA_DIR / "token.json"
 YOUTUBE_REDIRECT_URI = os.getenv(
     "YOUTUBE_REDIRECT_URI", f"{BACKEND_URL}/api/auth/youtube/callback"

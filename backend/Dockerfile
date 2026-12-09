@@ -4,9 +4,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
-# System packages required for ffmpeg (with libass) and yt-dlp HTTPS downloads
+# System packages required for ffmpeg (with libass + fonts) and yt-dlp JS/HTTPS downloads
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
+    && apt-get install -y --no-install-recommends ffmpeg fonts-liberation fonts-dejavu-core fontconfig nodejs ca-certificates curl \
+    && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

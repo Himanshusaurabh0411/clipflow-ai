@@ -16,7 +16,7 @@ from google.genai import types
 from pydantic import BaseModel
 
 from config import (
-    CLIPS_DIR, GEMINI_API_KEY, GEMINI_MODEL, MAX_CLIP_SECONDS, MAX_RENDER_WORKERS,
+    CLIPS_DIR, GEMINI_API_KEYS, GEMINI_MODEL, MAX_CLIP_SECONDS, MAX_RENDER_WORKERS,
     MIN_CLIP_SECONDS, RAW_DIR, SUBS_DIR, TRANSCRIPTS_DIR, WHISPER_MODEL,
 )
 from database import SessionLocal
@@ -264,6 +264,28 @@ def _transcript_for_llm(words: list[Word]) -> str:
     return "\n".join(lines)
 
 
+_gemini_key_index = 0
+_QUOTA_OR_KEY_TOKENS = (
+    "429",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "api_key_invalid",
+    "api key not valid",
+    "permission_denied",
+)
+
+
+def _should_rotate_gemini_key(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    if code in (401, 403, 429):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _QUOTA_OR_KEY_TOKENS)
+
+
 def analyze_with_gemini(
     words: list[Word],
     n: int,
@@ -271,9 +293,9 @@ def analyze_with_gemini(
     max_dur: float = MAX_CLIP_SECONDS,
     custom_prompt: str | None = None,
 ) -> list[ClipPlan]:
-    if not GEMINI_API_KEY:
+    global _gemini_key_index
+    if not GEMINI_API_KEYS:
         raise RuntimeError("GEMINI_API_KEY is not set in .env")
-    client = genai.Client(api_key=GEMINI_API_KEY)
     focus_block = (
         f"\nAdditional creator focus instructions: {custom_prompt.strip()}\n"
         if custom_prompt and custom_prompt.strip()
@@ -304,17 +326,34 @@ TRANSCRIPT:
         temperature=0.4,
     )
     last_err: Exception | None = None
-    for _ in range(2):
-        try:
-            resp = client.models.generate_content(model=GEMINI_MODEL, contents=prompt, config=config)
-            parsed = resp.parsed if isinstance(resp.parsed, ClipPlanList) else None
-            if parsed is None:
-                parsed = ClipPlanList.model_validate_json(resp.text)
-            return parsed.clips
-        except Exception as exc:  # retry once on transient / parse failures
-            last_err = exc
-            log.warning("Gemini attempt failed: %s", exc)
-    raise RuntimeError(f"Gemini analysis failed: {last_err}")
+    total_keys = len(GEMINI_API_KEYS)
+    start_idx = _gemini_key_index % total_keys
+
+    for offset in range(total_keys):
+        idx = (start_idx + offset) % total_keys
+        client = genai.Client(api_key=GEMINI_API_KEYS[idx])
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(model=GEMINI_MODEL, contents=prompt, config=config)
+                parsed = resp.parsed if isinstance(resp.parsed, ClipPlanList) else None
+                if parsed is None:
+                    parsed = ClipPlanList.model_validate_json(resp.text)
+                _gemini_key_index = idx
+                return parsed.clips
+            except Exception as exc:
+                last_err = exc
+                if _should_rotate_gemini_key(exc):
+                    log.warning(
+                        "Gemini key #%d/%d hit limit/auth error (%s); shifting to next key.",
+                        idx + 1,
+                        total_keys,
+                        exc,
+                    )
+                    _gemini_key_index = (idx + 1) % total_keys
+                    break
+                log.warning("Gemini attempt %d on key #%d failed: %s", attempt + 1, idx + 1, exc)
+
+    raise RuntimeError(f"Gemini analysis failed across {total_keys} key(s): {last_err}")
 
 
 def select_clips(
@@ -712,7 +751,9 @@ def _run(job_id: int) -> None:
         existing_local = resolve_raw_video_path(job) if url.startswith("local://") else None
 
     _set_job(job_id, status="downloading", progress_percent=5, error_message=None)
-    if existing_local is not None:
+    if url.startswith("local://"):
+        if existing_local is None:
+            raise RuntimeError("Uploaded source video is no longer in raw cache; please upload it again.")
         video = existing_local
         _set_job(job_id, progress_percent=20)
     else:
