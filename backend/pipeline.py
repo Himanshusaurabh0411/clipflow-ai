@@ -547,13 +547,40 @@ def _should_rotate_gemini_key(exc: Exception) -> bool:
     return any(tok in msg for tok in _QUOTA_OR_KEY_TOKENS)
 
 
+def _is_model_unavailable_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    if code == 404:
+        return True
+    msg = str(exc).lower()
+    return (
+        "404" in msg
+        or "not_found" in msg
+        or "no longer available" in msg
+        or "not found for api version" in msg
+    )
+
+
+def _candidate_gemini_models() -> list[str]:
+    ordered: list[str] = []
+    for m in (
+        GEMINI_MODEL,
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3-flash-preview",
+    ):
+        clean = (m or "").strip()
+        if clean and clean not in ordered:
+            ordered.append(clean)
+    return ordered
+
+
 def _generate_structured(
     prompt: str | list,
     schema: type[BaseModel],
     temperature: float = 0.4,
     audio_file: Path | None = None,
 ):
-    """Run Gemini structured JSON generation with multi-key failover and optional audio."""
+    """Run Gemini structured JSON generation with multi-key failover and model fallback."""
     global _gemini_key_index
     if not GEMINI_API_KEYS:
         raise RuntimeError("GEMINI_API_KEY is not set in .env")
@@ -571,48 +598,57 @@ def _generate_structured(
 
     last_err: Exception | None = None
     total_keys = len(GEMINI_API_KEYS)
-    start_idx = _gemini_key_index % total_keys
+    models = _candidate_gemini_models()
 
-    for offset in range(total_keys):
-        idx = (start_idx + offset) % total_keys
-        client = genai.Client(api_key=GEMINI_API_KEYS[idx])
-        for attempt in range(2):
-            uploaded_ref = None
-            try:
-                if audio_file is not None and inline_audio_bytes is not None:
-                    contents: str | list = [
-                        types.Part.from_bytes(data=inline_audio_bytes, mime_type="audio/mpeg"),
-                        prompt,
-                    ]
-                elif audio_file is not None:
-                    uploaded_ref = client.files.upload(file=str(audio_file))
-                    contents = [uploaded_ref, prompt]
-                else:
-                    contents = prompt
-                resp = client.models.generate_content(model=GEMINI_MODEL, contents=contents, config=config)
-                parsed = resp.parsed if isinstance(resp.parsed, schema) else None
-                if parsed is None:
-                    parsed = schema.model_validate_json(resp.text)
-                _gemini_key_index = idx
-                return parsed
-            except Exception as exc:
-                last_err = exc
-                if _should_rotate_gemini_key(exc):
-                    log.warning(
-                        "Gemini key #%d/%d hit limit/auth error (%s); shifting to next key.",
-                        idx + 1,
-                        total_keys,
-                        exc,
-                    )
-                    _gemini_key_index = (idx + 1) % total_keys
-                    break
-                log.warning("Gemini attempt %d on key #%d failed: %s", attempt + 1, idx + 1, exc)
-            finally:
-                if uploaded_ref is not None:
-                    try:
-                        client.files.delete(name=uploaded_ref.name)
-                    except Exception:
-                        pass
+    for model_name in models:
+        start_idx = _gemini_key_index % total_keys
+        model_missing = False
+        for offset in range(total_keys):
+            idx = (start_idx + offset) % total_keys
+            client = genai.Client(api_key=GEMINI_API_KEYS[idx])
+            for attempt in range(2):
+                uploaded_ref = None
+                try:
+                    if audio_file is not None and inline_audio_bytes is not None:
+                        contents: str | list = [
+                            types.Part.from_bytes(data=inline_audio_bytes, mime_type="audio/mpeg"),
+                            prompt,
+                        ]
+                    elif audio_file is not None:
+                        uploaded_ref = client.files.upload(file=str(audio_file))
+                        contents = [uploaded_ref, prompt]
+                    else:
+                        contents = prompt
+                    resp = client.models.generate_content(model=model_name, contents=contents, config=config)
+                    parsed = resp.parsed if isinstance(resp.parsed, schema) else None
+                    if parsed is None:
+                        parsed = schema.model_validate_json(resp.text)
+                    _gemini_key_index = idx
+                    return parsed
+                except Exception as exc:
+                    last_err = exc
+                    if _is_model_unavailable_error(exc):
+                        log.warning("Gemini model '%s' unavailable (%s); trying fallback model.", model_name, exc)
+                        model_missing = True
+                        break
+                    if _should_rotate_gemini_key(exc):
+                        log.warning(
+                            "Gemini key #%d/%d hit limit/auth error (%s); shifting to next key.",
+                            idx + 1,
+                            total_keys,
+                            exc,
+                        )
+                        _gemini_key_index = (idx + 1) % total_keys
+                        break
+                    log.warning("Gemini attempt %d (%s, key #%d) failed: %s", attempt + 1, model_name, idx + 1, exc)
+                finally:
+                    if uploaded_ref is not None:
+                        try:
+                            client.files.delete(name=uploaded_ref.name)
+                        except Exception:
+                            pass
+            if model_missing:
+                break
 
     raise RuntimeError(f"Gemini request failed across {total_keys} key(s): {last_err}")
 
