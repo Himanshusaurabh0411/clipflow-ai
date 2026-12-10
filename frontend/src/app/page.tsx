@@ -365,13 +365,52 @@ export default function DashboardPage() {
           await triggerJobWorkflow(retried.id);
         }
       } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          const stale =
+            (activeJob?.id === jobId ? activeJob : null) ??
+            recentJobs.find((j) => j.id === jobId);
+          if (stale && !stale.youtube_url.startsWith("local://")) {
+            try {
+              const recreated = await createJob({
+                youtube_url: stale.youtube_url,
+                clip_count: stale.clip_count,
+                framing_mode: stale.framing_mode,
+                caption_style: stale.caption_style,
+                hook_overlay: stale.hook_overlay,
+                custom_prompt: stale.custom_prompt,
+                min_duration: stale.min_duration,
+                max_duration: stale.max_duration,
+                auto_schedule: stale.auto_schedule,
+              });
+              setActiveJob(recreated);
+              setRecentJobs((prev) => [
+                recreated,
+                ...prev.filter((j) => j.id !== jobId && j.id !== recreated.id),
+              ]);
+              if (isVercelBackend || getApiBase() === "") {
+                await triggerJobWorkflow(recreated.id);
+              }
+              setBanner(null);
+              return;
+            } catch (recreateErr) {
+              setBanner({
+                type: "error",
+                text:
+                  recreateErr instanceof Error
+                    ? recreateErr.message
+                    : "Failed to recreate job.",
+              });
+              return;
+            }
+          }
+        }
         setBanner({
           type: "error",
           text: err instanceof Error ? err.message : "Failed to retry job.",
         });
       }
     },
-    [isVercelBackend]
+    [activeJob, recentJobs, isVercelBackend]
   );
 
   const handleDeleteJob = useCallback(
