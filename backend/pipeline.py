@@ -34,8 +34,8 @@ _WHISPER_LOCK = threading.Lock()
 _WHISPER_MODEL = None
 
 YTDLP_FORMAT = (
-    "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-    "best[height<=1080][ext=mp4]/best[height<=1080]"
+    "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+    "best[height<=720][ext=mp4]/best[height<=1080][ext=mp4]/best[height<=1080]/best"
 )
 
 
@@ -196,7 +196,7 @@ def download_video(url: str, job_id: int, cache_key: str) -> tuple[str, Path]:
 
     cmd = [
         "yt-dlp", "--no-playlist", "-q", "--no-warnings", "--force-overwrites",
-        "--concurrent-fragments", "4",
+        "--concurrent-fragments", "8",
         "-f", YTDLP_FORMAT, "--merge-output-format", "mp4",
         "-o", str(out), "--print", "title", "--no-simulate", url,
     ]
@@ -232,6 +232,65 @@ def _save_transcript_cache(cache_key: str, words: list[Word], duration: float) -
     cache_file.write_text(json.dumps(data), encoding="utf-8")
 
 
+def fetch_youtube_transcript_words(url: str, cache_key: str) -> tuple[list[Word], float] | None:
+    """Fast path: fetch YouTube's timed json3 subtitles in ~1-2s instead of running CPU Whisper."""
+    if not url or url.startswith("local://"):
+        return None
+    out_tpl = TRANSCRIPTS_DIR / f"{cache_key}_sub"
+    for stale in TRANSCRIPTS_DIR.glob(f"{cache_key}_sub*.json3"):
+        stale.unlink(missing_ok=True)
+    cmd = [
+        "yt-dlp", "--no-playlist", "-q", "--no-warnings",
+        "--skip-download", "--write-auto-sub", "--write-sub",
+        "--sub-lang", "en.*,en", "--sub-format", "json3",
+        "-o", str(out_tpl), url,
+    ]
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        candidates = sorted(TRANSCRIPTS_DIR.glob(f"{cache_key}_sub*.json3"))
+        if not candidates:
+            return None
+        sub_file = candidates[0]
+        payload = json.loads(sub_file.read_text(encoding="utf-8"))
+        words: list[Word] = []
+        for ev in payload.get("events", []):
+            segs = ev.get("segs")
+            if not segs:
+                continue
+            base_ms = int(ev.get("tStartMs") or 0)
+            dur_ms = int(ev.get("dDurationMs") or 2000)
+            ev_end_s = (base_ms + max(dur_ms, 200)) / 1000.0
+            raw_tokens: list[tuple[float, str]] = []
+            for seg in segs:
+                seg_text = (seg.get("utf8") or "").replace("\n", " ").strip()
+                if not seg_text or seg_text.startswith("[") and seg_text.endswith("]"):
+                    continue
+                seg_start_s = (base_ms + int(seg.get("tOffsetMs") or 0)) / 1000.0
+                parts = [p for p in seg_text.split() if p]
+                if len(parts) == 1:
+                    raw_tokens.append((seg_start_s, parts[0]))
+                elif parts:
+                    step = max(0.08, (ev_end_s - seg_start_s) / len(parts))
+                    for i, part in enumerate(parts):
+                        raw_tokens.append((seg_start_s + i * step, part))
+            for i, (w_start, w_text) in enumerate(raw_tokens):
+                next_start = raw_tokens[i + 1][0] if i + 1 < len(raw_tokens) else ev_end_s
+                w_end = max(w_start + 0.08, min(next_start, w_start + 0.8))
+                words.append(Word(round(w_start, 3), round(w_end, 3), w_text))
+        if len(words) < 12:
+            return None
+        final_dur = max(w.end for w in words)
+        _save_transcript_cache(cache_key, words, final_dur)
+        log.info("Fetched YouTube timed captions fast-path (%d words, %.1fs)", len(words), final_dur)
+        return words, final_dur
+    except Exception as exc:
+        log.info("YouTube fast caption fetch skipped (%s); will use Whisper.", exc)
+        return None
+    finally:
+        for stale in TRANSCRIPTS_DIR.glob(f"{cache_key}_sub*.json3"):
+            stale.unlink(missing_ok=True)
+
+
 def transcribe(video: Path, job_id: int, cache_key: str) -> tuple[list[Word], float]:
     cached = load_cached_transcript(cache_key)
     if cached is not None:
@@ -256,7 +315,13 @@ def transcribe(video: Path, job_id: int, cache_key: str) -> tuple[list[Word], fl
 
         model = _get_whisper_model()
         segments, info = model.transcribe(
-            str(audio_input), word_timestamps=True, vad_filter=True, beam_size=1
+            str(audio_input),
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+            condition_on_previous_text=False,
+            beam_size=1,
+            best_of=1,
         )
         duration = float(info.duration or 0)
         words: list[Word] = []
@@ -629,7 +694,7 @@ def _run_ffmpeg(cmd: list[str]) -> subprocess.CompletedProcess:
 
 
 def render_clip(
-    src: Path,
+    src: Path | str,
     ass_name: str | None,
     start: float,
     end: float,
@@ -637,7 +702,8 @@ def render_clip(
     mode: str,
 ) -> None:
     sub_suffix = f",subtitles={ass_name}" if ass_name else ""
-    has_audio = _has_audio_stream(src)
+    src_str = str(src)
+    has_audio = True if src_str.startswith(("http://", "https://")) else _has_audio_stream(Path(src_str))
 
     if mode == "blurred_background":
         # Downscale first before blurring: visually smoother & ~10x faster than 1080p boxblur
@@ -645,15 +711,15 @@ def render_clip(
             "[0:v]split=2[bg][fg];"
             "[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
             "boxblur=10:2,scale=1080:1920:flags=bilinear[b];"
-            "[fg]scale=1080:-2:flags=lanczos[f];"
+            "[fg]scale=1080:-2:flags=bilinear[f];"
             f"[b][f]overlay=(W-w)/2:(H-h)/2{sub_suffix},format=yuv420p[v]"
         )
         video_args = ["-filter_complex", fc, "-map", "[v]"]
         if has_audio:
-            video_args += ["-map", "0:a:0"]
+            video_args += ["-map", "0:a:0?"]
     else:
         vf = (
-            "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,"
+            "scale=1080:1920:force_original_aspect_ratio=increase:flags=bilinear,"
             f"crop=1080:1920{sub_suffix},format=yuv420p"
         )
         video_args = ["-vf", vf]
@@ -661,12 +727,12 @@ def render_clip(
             video_args += ["-an"]
 
     audio_args = (
-        ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k"]
+        ["-af", "dynaudnorm=f=150:g=7", "-c:a", "aac", "-b:a", "160k", "-ac", "2"]
         if has_audio
         else []
     )
 
-    sw_codec = ["-c:v", "libx264", "-crf", "19", "-preset", "veryfast"]
+    sw_codec = ["-c:v", "libx264", "-crf", "21", "-preset", "superfast", "-threads", "0"]
     hw_codec = ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M", "-allow_sw", "1"]
 
     codec_choices = [hw_codec, sw_codec] if _supports_videotoolbox() else [sw_codec]
@@ -674,7 +740,7 @@ def render_clip(
     for codec_args in codec_choices:
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{end - start:.3f}",
+            "-ss", f"{start:.3f}", "-i", src_str, "-t", f"{end - start:.3f}",
             *video_args,
             *codec_args,
             *audio_args,
@@ -1009,6 +1075,7 @@ def step_transcribe(job_id: int) -> dict:
         if job is None:
             raise ValueError(f"Job {job_id} not found")
         cache_key = get_job_cache_key(job)
+        url = job.youtube_url
         existing_transcript_url = job.transcript_blob_url
 
     _set_job(job_id, status="transcribing", progress_percent=22)
@@ -1017,11 +1084,15 @@ def step_transcribe(job_id: int) -> dict:
         _set_job(job_id, status="analyzing", progress_percent=55)
         return {"job_id": job_id, "transcript_blob_url": existing_transcript_url}
 
-    with SessionLocal() as db:
-        job = db.get(Job, job_id)
-        video = _ensure_raw_video(job)
+    fast = load_cached_transcript(cache_key)
+    if fast is None:
+        fast = fetch_youtube_transcript_words(url, cache_key)
+    if fast is None:
+        with SessionLocal() as db:
+            job = db.get(Job, job_id)
+            video = _ensure_raw_video(job)
+        transcribe(video, job_id, cache_key)
 
-    words, _duration = transcribe(video, job_id, cache_key)
     transcript_file = TRANSCRIPTS_DIR / f"{cache_key}.json"
     transcript_blob_url = existing_transcript_url
     if is_blob_enabled() and transcript_file.exists():
@@ -1118,7 +1189,8 @@ def step_render_clip(clip_id: int) -> dict:
             raise RuntimeError(f"Job {clip.job_id} disappeared")
         job_id = job.id
         cache_key = get_job_cache_key(job)
-        video = _ensure_raw_video(job)
+        local_raw = resolve_raw_video_path(job)
+        raw_blob_url = job.raw_blob_url
         words = _ensure_transcript(job, cache_key)
         start, end, hook_banner = clip.start_time, clip.end_time, clip.hook_banner
         mode = clip.framing_mode or job.framing_mode or "center_crop"
@@ -1141,10 +1213,29 @@ def step_render_clip(clip_id: int) -> dict:
         ass_path.unlink(missing_ok=True)
 
     out = CLIPS_DIR / f"{job_id}_{clip_id}.mp4"
-    try:
-        render_clip(video, ass_name, start, end, out, mode)
-    except Exception:
-        log.exception("Render failed for clip %s", clip_id)
+    rendered_ok = False
+    if local_raw is not None:
+        try:
+            render_clip(local_raw, ass_name, start, end, out, mode)
+            rendered_ok = True
+        except Exception:
+            log.exception("Local render failed for clip %s", clip_id)
+    elif raw_blob_url:
+        try:
+            render_clip(raw_blob_url, ass_name, start, end, out, mode)
+            rendered_ok = True
+        except Exception as exc:
+            log.warning("HTTP-range render failed for clip %s (%s); downloading raw fallback.", clip_id, exc)
+            with SessionLocal() as db:
+                job = db.get(Job, job_id)
+                fallback_video = _ensure_raw_video(job) if job else None
+            if fallback_video is not None:
+                try:
+                    render_clip(fallback_video, ass_name, start, end, out, mode)
+                    rendered_ok = True
+                except Exception:
+                    log.exception("Fallback render failed for clip %s", clip_id)
+    if not rendered_ok:
         with SessionLocal() as db:
             db.query(Clip).filter(Clip.id == clip_id).delete()
             db.commit()

@@ -106,9 +106,7 @@ export async function processVideoJobWorkflow(jobId: number) {
     await transcribeStep(jobId);
     const { clip_ids: clipIds } = await analyzeStep(jobId);
 
-    for (const clipId of clipIds) {
-      await renderClipStep(clipId);
-    }
+    await Promise.all(clipIds.map((clipId) => renderClipStep(clipId)));
 
     return await finalizeStep(jobId);
   } catch (err) {
