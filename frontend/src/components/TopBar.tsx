@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  AlertCircle,
   Bot,
   CalendarDays,
   HardDrive,
@@ -219,22 +218,23 @@ export function TopBar({
             </div>
           ) : (
             <div className="flex items-center gap-2">
-              {missingSecrets && (
+              {missingSecrets ? (
                 <span
-                  title="Place Google OAuth credentials at backend/client_secrets.json to connect YouTube"
-                  className="hidden items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-300 md:inline-flex"
+                  title="Clip generation, MP4/Cover download, and YT/IG copy packs work right now. To enable direct 1-click YouTube auto-upload later, add YOUTUBE_CLIENT_SECRETS_JSON in Vercel Environment Variables."
+                  className="hidden items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 md:inline-flex"
                 >
-                  <AlertCircle className="h-3.5 w-3.5" />
-                  Needs client_secrets.json
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Manual Export Ready
                 </span>
+              ) : (
+                <a
+                  href={getYouTubeLoginUrl()}
+                  className="inline-flex items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-red-600/20 transition hover:bg-red-500 focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2 focus:ring-offset-[#08090d]"
+                >
+                  <Youtube className="h-4 w-4" />
+                  <span>Connect YouTube</span>
+                </a>
               )}
-              <a
-                href={getYouTubeLoginUrl()}
-                className="inline-flex items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-red-600/20 transition hover:bg-red-500 focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2 focus:ring-offset-[#08090d]"
-              >
-                <Youtube className="h-4 w-4" />
-                <span>Connect YouTube</span>
-              </a>
             </div>
           )}
         </div>
