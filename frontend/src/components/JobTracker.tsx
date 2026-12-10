@@ -10,6 +10,7 @@ import {
   Film,
   Loader2,
   RotateCw,
+  Upload,
   XCircle,
 } from "lucide-react";
 import type { Job, JobStatus } from "@/lib/types";
@@ -17,6 +18,7 @@ import type { Job, JobStatus } from "@/lib/types";
 interface JobTrackerProps {
   job: Job;
   onRetryJob: (jobId: number) => void;
+  onSwitchToUpload?: () => void;
 }
 
 const PIPELINE_STEPS: {
@@ -39,7 +41,7 @@ const CAPTION_LABELS: Record<string, string> = {
   none: "No Captions",
 };
 
-export function JobTracker({ job, onRetryJob }: JobTrackerProps) {
+export function JobTracker({ job, onRetryJob, onSwitchToUpload }: JobTrackerProps) {
   const isFailed = job.status === "failed";
   const isCompleted = job.status === "completed";
   const activeStepIdx = isFailed
@@ -202,11 +204,25 @@ export function JobTracker({ job, onRetryJob }: JobTrackerProps) {
               isFailed ? "text-red-400" : "text-amber-400"
             }`}
           />
-          <div className="min-w-0 break-words leading-relaxed">
+          <div className="min-w-0 flex-1 break-words leading-relaxed">
             <span className="font-semibold">
               {isFailed ? "Pipeline Error: " : "Notice: "}
             </span>
             {job.error_message}
+            {isFailed &&
+              onSwitchToUpload &&
+              job.error_message.includes("Upload File") && (
+                <div className="mt-2.5">
+                  <button
+                    type="button"
+                    onClick={onSwitchToUpload}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/20 px-3 py-1.5 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/30 hover:text-white"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Switch to Upload File</span>
+                  </button>
+                </div>
+              )}
           </div>
         </div>
       )}

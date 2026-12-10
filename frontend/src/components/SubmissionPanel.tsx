@@ -21,6 +21,9 @@ import type { CaptionStyle, FramingMode, Job, JobCreatePayload } from "@/lib/typ
 
 interface SubmissionPanelProps {
   autoSchedule: boolean;
+  sourceMode?: "url" | "file";
+  onSourceModeChange?: (mode: "url" | "file") => void;
+  uploadPercent?: number | null;
   onSubmitJob: (payload: JobCreatePayload) => Promise<void>;
   onUploadJob: (formData: FormData) => Promise<void>;
   submitting: boolean;
@@ -76,6 +79,9 @@ const AI_ANGLE_PRESETS: { label: string; prompt: string }[] = [
 
 export function SubmissionPanel({
   autoSchedule,
+  sourceMode: controlledSourceMode,
+  onSourceModeChange,
+  uploadPercent,
   onSubmitJob,
   onUploadJob,
   submitting,
@@ -86,7 +92,12 @@ export function SubmissionPanel({
   onRetryJob,
   onDeleteJob,
 }: SubmissionPanelProps) {
-  const [sourceMode, setSourceMode] = useState<"url" | "file">("url");
+  const [internalSourceMode, setInternalSourceMode] = useState<"url" | "file">("url");
+  const sourceMode = controlledSourceMode ?? internalSourceMode;
+  const setSourceMode = (mode: "url" | "file") => {
+    setInternalSourceMode(mode);
+    onSourceModeChange?.(mode);
+  };
   const [youtubeUrl, setYoutubeUrl] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
@@ -383,7 +394,11 @@ export function SubmissionPanel({
               {submitting ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Starting...</span>
+                  <span>
+                    {typeof uploadPercent === "number"
+                      ? `Uploading ${uploadPercent}%...`
+                      : "Starting..."}
+                  </span>
                 </>
               ) : (
                 <>

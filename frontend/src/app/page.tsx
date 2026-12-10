@@ -49,6 +49,8 @@ export default function DashboardPage() {
 
   const [recentJobs, setRecentJobs] = useState<Job[]>([]);
   const [activeJob, setActiveJob] = useState<Job | null>(null);
+  const [sourceMode, setSourceMode] = useState<"url" | "file">("url");
+  const [uploadPercent, setUploadPercent] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -249,6 +251,7 @@ export default function DashboardPage() {
         );
       } finally {
         setSubmitting(false);
+        setUploadPercent(null);
       }
     },
     [isVercelBackend]
@@ -264,11 +267,16 @@ export default function DashboardPage() {
         const fileEntry = formData.get("file");
 
         if (useBlobClient && fileEntry instanceof File) {
+          setUploadPercent(1);
           const blob = await uploadToBlob(`raw/${fileEntry.name}`, fileEntry, {
             access: "public",
             handleUploadUrl: "/api/blob/upload",
             multipart: fileEntry.size > 10 * 1024 * 1024,
+            onUploadProgress: ({ percentage }) => {
+              setUploadPercent(Math.max(1, Math.min(99, Math.round(percentage))));
+            },
           });
+          setUploadPercent(100);
           created = await createBlobJob({
             blob_url: blob.url,
             filename: fileEntry.name,
@@ -300,6 +308,7 @@ export default function DashboardPage() {
         );
       } finally {
         setSubmitting(false);
+        setUploadPercent(null);
       }
     },
     [isVercelBackend]
@@ -469,6 +478,9 @@ export default function DashboardPage() {
           <>
             <SubmissionPanel
               autoSchedule={autoSchedule}
+              sourceMode={sourceMode}
+              onSourceModeChange={setSourceMode}
+              uploadPercent={uploadPercent}
               onSubmitJob={handleSubmitJob}
               onUploadJob={handleUploadJob}
               submitting={submitting}
@@ -481,7 +493,14 @@ export default function DashboardPage() {
             />
 
             {activeJob && (
-              <JobTracker job={activeJob} onRetryJob={handleRetryJob} />
+              <JobTracker
+                job={activeJob}
+                onRetryJob={handleRetryJob}
+                onSwitchToUpload={() => {
+                  setSourceMode("file");
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+              />
             )}
 
             {activeJob && activeJob.clips.length > 0 && (
