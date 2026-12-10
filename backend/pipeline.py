@@ -1,4 +1,5 @@
-"""Download -> cached Whisper transcription -> Gemini viral analysis -> ASS captions -> parallel 9:16 ffmpeg render."""
+"""Download -> fast captions / Gemini Audio + Whisper -> ASS captions -> 9:16 ffmpeg render."""
+import gc
 import json
 import logging
 import os
@@ -158,6 +159,22 @@ def _has_audio_stream(src: Path) -> bool:
         return True
 
 
+def _probe_media_duration(src: Path | str) -> float:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(src),
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return max(0.0, float(proc.stdout.strip()))
+    except Exception:
+        pass
+    return 0.0
+
+
 def _get_whisper_model():
     global _WHISPER_MODEL
     if _WHISPER_MODEL is not None:
@@ -168,9 +185,21 @@ def _get_whisper_model():
 
             threads = min(8, os.cpu_count() or 4)
             log.info("Loading Whisper model '%s' (cpu_threads=%s)", WHISPER_MODEL, threads)
-            _WHISPER_MODEL = WhisperModel(
-                WHISPER_MODEL, device="cpu", compute_type="int8", cpu_threads=threads
-            )
+            try:
+                _WHISPER_MODEL = WhisperModel(
+                    WHISPER_MODEL,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=threads,
+                    local_files_only=True,
+                )
+            except Exception:
+                _WHISPER_MODEL = WhisperModel(
+                    WHISPER_MODEL,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=threads,
+                )
     return _WHISPER_MODEL
 
 
@@ -241,9 +270,9 @@ def load_cached_transcript(cache_key: str) -> tuple[list[Word], float] | None:
         return None
     try:
         payload = json.loads(cache_file.read_text(encoding="utf-8"))
-        words = [Word(float(w["s"]), float(w["e"]), str(w["w"])) for w in payload["words"]]
+        words = [Word(float(w["s"]), float(w["e"]), str(w["w"])) for w in payload.get("words", [])]
         duration = float(payload.get("duration") or (words[-1].end if words else 0.0))
-        if words:
+        if words or payload.get("mode") == "gemini_audio":
             return words, duration
     except Exception as exc:
         log.warning("Failed to load transcript cache %s: %s", cache_file.name, exc)
@@ -272,7 +301,7 @@ def fetch_youtube_transcript_words(url: str, cache_key: str) -> tuple[list[Word]
                 [
                     "yt-dlp", "--no-playlist", "-q", "--no-warnings", *cookie_args,
                     "--skip-download", "--write-auto-sub", "--write-sub",
-                    "--sub-lang", "en.*,en", "--sub-format", "json3",
+                    "--sub-lang", "en.*,en,hi.*,hi", "--sub-format", "json3",
                     "-o", str(out_tpl), url,
                 ],
                 capture_output=True,
@@ -323,12 +352,115 @@ def fetch_youtube_transcript_words(url: str, cache_key: str) -> tuple[list[Word]
             stale.unlink(missing_ok=True)
 
 
+def _extract_audio_mp3(src: Path | str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
+            "-b:a", "24k", str(dest),
+        ],
+        capture_output=True, text=True, timeout=180,
+    )
+    if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+        raise RuntimeError(f"Audio extraction failed: {proc.stderr.strip()[-400:]}")
+    return dest
+
+
+def _transcribe_clip_slice(
+    src: Path | str,
+    start: float,
+    end: float,
+    cache_key: str,
+    clip_id: int,
+) -> list[Word]:
+    """Transcribe only a single 15-60s clip window (~2s, low RAM) for exact ASS word timings."""
+    slice_cache = TRANSCRIPTS_DIR / f"{cache_key}_clip_{clip_id}.json"
+    if slice_cache.exists():
+        try:
+            payload = json.loads(slice_cache.read_text(encoding="utf-8"))
+            cached = [Word(float(w["s"]), float(w["e"]), str(w["w"])) for w in payload.get("words", [])]
+            if cached:
+                return cached
+        except Exception:
+            pass
+
+    tmp_wav = RAW_DIR / f"{cache_key}_slice_{clip_id}.wav"
+    dur = max(1.0, end - start)
+    try:
+        wav_proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{dur:.3f}",
+                "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(tmp_wav),
+            ],
+            capture_output=True, text=True, timeout=45,
+        )
+        if wav_proc.returncode != 0 or not tmp_wav.exists() or tmp_wav.stat().st_size == 0:
+            return []
+
+        model = _get_whisper_model()
+        segments, _info = model.transcribe(
+            str(tmp_wav),
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 300},
+            condition_on_previous_text=False,
+            beam_size=1,
+            best_of=1,
+        )
+        words: list[Word] = []
+        for seg in segments:
+            for w in seg.words or []:
+                text = w.word.strip()
+                if text:
+                    words.append(Word(round(start + w.start, 3), round(start + w.end, 3), text))
+        if words:
+            slice_cache.write_text(
+                json.dumps({"words": [{"s": w.start, "e": w.end, "w": w.word} for w in words]}),
+                encoding="utf-8",
+            )
+        return words
+    finally:
+        tmp_wav.unlink(missing_ok=True)
+        gc.collect()
+
+
 def transcribe(video: Path | str, job_id: int, cache_key: str) -> tuple[list[Word], float]:
     cached = load_cached_transcript(cache_key)
     if cached is not None:
         log.info("Job %s reusing cached transcript (%s words)", job_id, len(cached[0]))
         _set_job(job_id, progress_percent=55)
         return cached
+
+    # Long videos (>4m on Vercel, >8m locally): skip full-file CPU Whisper (prevents OOM & 20m stalls);
+    # extract a tiny ~24kbps MP3 for direct Gemini Audio analysis and run Whisper only on chosen 30s slices.
+    probe_dur = _probe_media_duration(video)
+    max_whisper_dur = 240.0 if ON_VERCEL else 480.0
+    if probe_dur > max_whisper_dur:
+        mp3_path = TRANSCRIPTS_DIR / f"{cache_key}.mp3"
+        _extract_audio_mp3(video, mp3_path)
+        audio_blob_url = ""
+        if is_blob_enabled():
+            audio_blob_url = upload_file(
+                mp3_path,
+                f"transcripts/{cache_key}.mp3",
+                content_type="audio/mpeg",
+                add_random_suffix=False,
+            )
+        cache_file = TRANSCRIPTS_DIR / f"{cache_key}.json"
+        cache_file.write_text(
+            json.dumps({
+                "mode": "gemini_audio",
+                "duration": probe_dur,
+                "audio_blob_url": audio_blob_url,
+                "words": [],
+            }),
+            encoding="utf-8",
+        )
+        log.info("Long video (%.1fs): prepared lightweight Gemini Audio track (%d KB)", probe_dur, mp3_path.stat().st_size // 1024)
+        _set_job(job_id, progress_percent=55)
+        return [], probe_dur
 
     # Extract lightweight 16kHz mono WAV so Whisper doesn't decode 1080p video frames
     tmp_wav = RAW_DIR / f"{cache_key}_{job_id}_16k.wav"
@@ -377,6 +509,7 @@ def transcribe(video: Path | str, job_id: int, cache_key: str) -> tuple[list[Wor
         return words, final_dur
     finally:
         tmp_wav.unlink(missing_ok=True)
+        gc.collect()
 
 
 # --------------------------------------------------------------------------- Gemini analysis
@@ -414,8 +547,13 @@ def _should_rotate_gemini_key(exc: Exception) -> bool:
     return any(tok in msg for tok in _QUOTA_OR_KEY_TOKENS)
 
 
-def _generate_structured(prompt: str, schema: type[BaseModel], temperature: float = 0.4):
-    """Run Gemini structured JSON generation with multi-key failover and retries."""
+def _generate_structured(
+    prompt: str | list,
+    schema: type[BaseModel],
+    temperature: float = 0.4,
+    audio_file: Path | None = None,
+):
+    """Run Gemini structured JSON generation with multi-key failover and optional audio."""
     global _gemini_key_index
     if not GEMINI_API_KEYS:
         raise RuntimeError("GEMINI_API_KEY is not set in .env")
@@ -425,6 +563,12 @@ def _generate_structured(prompt: str, schema: type[BaseModel], temperature: floa
         response_schema=schema,
         temperature=temperature,
     )
+    inline_audio_bytes: bytes | None = None
+    if audio_file is not None and audio_file.exists():
+        size = audio_file.stat().st_size
+        if size <= 18 * 1024 * 1024:
+            inline_audio_bytes = audio_file.read_bytes()
+
     last_err: Exception | None = None
     total_keys = len(GEMINI_API_KEYS)
     start_idx = _gemini_key_index % total_keys
@@ -433,8 +577,19 @@ def _generate_structured(prompt: str, schema: type[BaseModel], temperature: floa
         idx = (start_idx + offset) % total_keys
         client = genai.Client(api_key=GEMINI_API_KEYS[idx])
         for attempt in range(2):
+            uploaded_ref = None
             try:
-                resp = client.models.generate_content(model=GEMINI_MODEL, contents=prompt, config=config)
+                if audio_file is not None and inline_audio_bytes is not None:
+                    contents: str | list = [
+                        types.Part.from_bytes(data=inline_audio_bytes, mime_type="audio/mpeg"),
+                        prompt,
+                    ]
+                elif audio_file is not None:
+                    uploaded_ref = client.files.upload(file=str(audio_file))
+                    contents = [uploaded_ref, prompt]
+                else:
+                    contents = prompt
+                resp = client.models.generate_content(model=GEMINI_MODEL, contents=contents, config=config)
                 parsed = resp.parsed if isinstance(resp.parsed, schema) else None
                 if parsed is None:
                     parsed = schema.model_validate_json(resp.text)
@@ -452,30 +607,27 @@ def _generate_structured(prompt: str, schema: type[BaseModel], temperature: floa
                     _gemini_key_index = (idx + 1) % total_keys
                     break
                 log.warning("Gemini attempt %d on key #%d failed: %s", attempt + 1, idx + 1, exc)
+            finally:
+                if uploaded_ref is not None:
+                    try:
+                        client.files.delete(name=uploaded_ref.name)
+                    except Exception:
+                        pass
 
     raise RuntimeError(f"Gemini request failed across {total_keys} key(s): {last_err}")
 
 
-def analyze_with_gemini(
-    words: list[Word],
-    n: int,
-    min_dur: float = MIN_CLIP_SECONDS,
-    max_dur: float = MAX_CLIP_SECONDS,
-    custom_prompt: str | None = None,
-) -> list[ClipPlan]:
+def _clip_packaging_rules(n: int, min_dur: float, max_dur: float, custom_prompt: str | None) -> str:
     focus_block = (
         f"\nAdditional creator focus instructions: {custom_prompt.strip()}\n"
         if custom_prompt and custom_prompt.strip()
         else ""
     )
-    prompt = f"""You are an expert short-form video strategist who packages high-retention viral YouTube Shorts & Instagram Reels.
-Below is a timestamped transcript. Each line starts with [seconds] where that line begins.
-
-Select the {n + 2} best NON-OVERLAPPING moments to cut into vertical 9:16 clips ready to publish to YouTube Shorts and Instagram Reels.
+    return f"""Select the {n + 2} best NON-OVERLAPPING moments to cut into vertical 9:16 clips ready to publish to YouTube Shorts and Instagram Reels.
 Rules:
 - Each clip must be between {min_dur:.0f} and {max_dur:.0f} seconds long.
 - It must open with a strong pattern-interrupt hook in the first 3 seconds and finish a complete thought, payoff, or loopable ending.
-- start_time and end_time are seconds in the original video and must align with transcript timestamps.
+- start_time and end_time are seconds from the beginning of the media (in seconds, e.g. 142.5 to 176.0).
 - virality_score, hook_score, pacing_score, curiosity_score, share_score are integers from 1 to 100.
 - hook_reason: one concise sentence on why the opening grabs retention.
 - improvement_tip: one specific, actionable tip (max 150 chars) to make this clip perform even better.
@@ -489,13 +641,105 @@ Rules:
 - ig_hashtags: 8 to 12 targeted Instagram Reels hashtags mixing broad discovery and niche tags.
 - cover_text: 2 to 5 bold words (ALL CAPS, max 36 chars) for the Reel/Short cover frame.
 - cover_offset_sec: best offset in seconds (e.g. 1.5 to 6.0) inside the clip for an expressive cover frame.
-- music_vibe: brief background music style + mix note (max 70 chars, e.g. "Dark Minimal Synth · keep at 10% under speech").{focus_block}
+- music_vibe: brief background music style + mix note (max 70 chars, e.g. "Dark Minimal Synth · keep at 10% under speech").{focus_block}"""
+
+
+def analyze_with_gemini(
+    words: list[Word],
+    n: int,
+    min_dur: float = MIN_CLIP_SECONDS,
+    max_dur: float = MAX_CLIP_SECONDS,
+    custom_prompt: str | None = None,
+) -> list[ClipPlan]:
+    prompt = f"""You are an expert short-form video strategist who packages high-retention viral YouTube Shorts & Instagram Reels.
+Below is a timestamped transcript. Each line starts with [seconds] where that line begins.
+
+{_clip_packaging_rules(n, min_dur, max_dur, custom_prompt)}
 
 TRANSCRIPT:
 {_transcript_for_llm(words)}
 """
     parsed = _generate_structured(prompt, ClipPlanList, temperature=0.4)
     return parsed.clips
+
+
+def analyze_audio_with_gemini(
+    audio_path: Path,
+    total_duration: float,
+    n: int,
+    min_dur: float = MIN_CLIP_SECONDS,
+    max_dur: float = MAX_CLIP_SECONDS,
+    custom_prompt: str | None = None,
+) -> list[ClipPlan]:
+    prompt = f"""You are an expert short-form video strategist who packages high-retention viral YouTube Shorts & Instagram Reels.
+Listen to the attached audio track (total duration {total_duration:.1f} seconds) and pick the highest-retention moments directly from the spoken audio.
+
+{_clip_packaging_rules(n, min_dur, max_dur, custom_prompt)}
+Make sure every start_time >= 0 and every end_time <= {total_duration:.1f}.
+"""
+    parsed = _generate_structured(prompt, ClipPlanList, temperature=0.4, audio_file=audio_path)
+    return parsed.clips
+
+
+def _normalize_plan(p: ClipPlan, start: float, end: float) -> ClipPlan:
+    alt_titles = [t.strip()[:60] for t in (p.alt_titles or []) if t and t.strip()][:2]
+    clamp = lambda val: max(1, min(100, int(val)))
+    clip_dur = max(1.0, end - start)
+    cov_off = round(min(max(0.4, float(p.cover_offset_sec or 1.5)), max(0.5, clip_dur - 0.5)), 2)
+    return ClipPlan(
+        start_time=round(start, 2),
+        end_time=round(end, 2),
+        virality_score=clamp(p.virality_score),
+        hook_score=clamp(p.hook_score),
+        pacing_score=clamp(p.pacing_score),
+        curiosity_score=clamp(p.curiosity_score),
+        share_score=clamp(p.share_score),
+        hook_reason=p.hook_reason.strip(),
+        improvement_tip=(p.improvement_tip or "").strip()[:220],
+        hook_banner=re.sub(r"\s+", " ", (p.hook_banner or "").strip())[:45].upper(),
+        title=p.title.strip()[:60],
+        alt_titles=alt_titles,
+        description=p.description.strip(),
+        hashtags=_normalize_tags(p.hashtags),
+        pinned_comment=(p.pinned_comment or "").strip()[:280],
+        ig_caption=(p.ig_caption or "").strip()[:600],
+        ig_hashtags=_normalize_tags(p.ig_hashtags or [], limit=12),
+        cover_text=re.sub(r"\s+", " ", (p.cover_text or "").strip())[:40].upper(),
+        cover_offset_sec=cov_off,
+        music_vibe=(p.music_vibe or "").strip()[:80],
+    )
+
+
+def select_clips_audio(
+    plans: list[ClipPlan],
+    total_duration: float,
+    n: int,
+    min_dur: float = MIN_CLIP_SECONDS,
+    max_dur: float = MAX_CLIP_SECONDS,
+) -> list[ClipPlan]:
+    target_mid = (min_dur + max_dur) / 2.0
+    chosen: list[ClipPlan] = []
+    for p in sorted(plans, key=lambda c: c.virality_score, reverse=True):
+        start = max(0.0, float(p.start_time))
+        end = min(total_duration, float(p.end_time)) if total_duration > 0 else float(p.end_time)
+        if end - start > max_dur:
+            end = start + max_dur
+        elif end - start < min_dur:
+            end = min(total_duration, start + target_mid) if total_duration > 0 else start + target_mid
+            if end - start < min_dur and start > 0:
+                start = max(0.0, end - min_dur)
+        if not (min_dur <= end - start <= max_dur):
+            continue
+        if any(start < c.end_time and end > c.start_time for c in chosen):
+            continue
+        chosen.append(_normalize_plan(p, start, end))
+        if len(chosen) == n:
+            break
+    if not chosen:
+        raise RuntimeError(
+            f"Gemini returned no usable {min_dur:.0f}-{max_dur:.0f}s clips for this video."
+        )
+    return chosen
 
 
 def select_clips(
@@ -531,34 +775,7 @@ def select_clips(
             continue
         if any(start < c.end_time and end > c.start_time for c in chosen):
             continue
-        alt_titles = [t.strip()[:60] for t in (p.alt_titles or []) if t and t.strip()][:2]
-        clamp = lambda val: max(1, min(100, int(val)))
-        clip_dur = max(1.0, end - start)
-        cov_off = round(min(max(0.4, float(p.cover_offset_sec or 1.5)), max(0.5, clip_dur - 0.5)), 2)
-        chosen.append(
-            ClipPlan(
-                start_time=start,
-                end_time=end,
-                virality_score=clamp(p.virality_score),
-                hook_score=clamp(p.hook_score),
-                pacing_score=clamp(p.pacing_score),
-                curiosity_score=clamp(p.curiosity_score),
-                share_score=clamp(p.share_score),
-                hook_reason=p.hook_reason.strip(),
-                improvement_tip=(p.improvement_tip or "").strip()[:220],
-                hook_banner=re.sub(r"\s+", " ", (p.hook_banner or "").strip())[:45].upper(),
-                title=p.title.strip()[:60],
-                alt_titles=alt_titles,
-                description=p.description.strip(),
-                hashtags=_normalize_tags(p.hashtags),
-                pinned_comment=(p.pinned_comment or "").strip()[:280],
-                ig_caption=(p.ig_caption or "").strip()[:600],
-                ig_hashtags=_normalize_tags(p.ig_hashtags or [], limit=12),
-                cover_text=re.sub(r"\s+", " ", (p.cover_text or "").strip())[:40].upper(),
-                cover_offset_sec=cov_off,
-                music_vibe=(p.music_vibe or "").strip()[:80],
-            )
-        )
+        chosen.append(_normalize_plan(p, start, end))
         if len(chosen) == n:
             break
     if not chosen:
@@ -766,7 +983,10 @@ def render_clip(
         else []
     )
 
-    sw_codec = ["-c:v", "libx264", "-crf", "21", "-preset", "superfast", "-threads", "0"]
+    sw_codec = [
+        "-c:v", "libx264", "-crf", "21", "-preset", "superfast",
+        "-threads", "2" if ON_VERCEL else "0",
+    ]
     hw_codec = ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M", "-allow_sw", "1"]
 
     codec_choices = [hw_codec, sw_codec] if _supports_videotoolbox() else [sw_codec]
@@ -803,16 +1023,36 @@ def _ensure_raw_video(job: Job) -> Path:
     )
 
 
-def _ensure_transcript(job: Job, cache_key: str) -> list[Word]:
-    cached = load_cached_transcript(cache_key)
-    if cached is not None:
-        return cached[0]
+def _ensure_transcript_meta(job: Job, cache_key: str) -> dict:
+    cache_file = TRANSCRIPTS_DIR / f"{cache_key}.json"
+    if cache_file.exists():
+        try:
+            payload = json.loads(cache_file.read_text(encoding="utf-8"))
+            words = [Word(float(w["s"]), float(w["e"]), str(w["w"])) for w in payload.get("words", [])]
+            return {
+                "mode": payload.get("mode", "words"),
+                "duration": float(payload.get("duration") or (words[-1].end if words else 0.0)),
+                "audio_blob_url": payload.get("audio_blob_url", ""),
+                "words": words,
+            }
+        except Exception:
+            pass
     if job.transcript_blob_url:
         raw_json = download_bytes(job.transcript_blob_url).decode("utf-8")
-        (TRANSCRIPTS_DIR / f"{cache_key}.json").write_text(raw_json, encoding="utf-8")
+        cache_file.write_text(raw_json, encoding="utf-8")
         payload = json.loads(raw_json)
-        return [Word(float(w["s"]), float(w["e"]), str(w["w"])) for w in payload["words"]]
-    return []
+        words = [Word(float(w["s"]), float(w["e"]), str(w["w"])) for w in payload.get("words", [])]
+        return {
+            "mode": payload.get("mode", "words"),
+            "duration": float(payload.get("duration") or (words[-1].end if words else 0.0)),
+            "audio_blob_url": payload.get("audio_blob_url", ""),
+            "words": words,
+        }
+    return {"mode": "words", "duration": 0.0, "audio_blob_url": "", "words": []}
+
+
+def _ensure_transcript(job: Job, cache_key: str) -> list[Word]:
+    return _ensure_transcript_meta(job, cache_key)["words"]
 
 
 def _store_rendered_clip(job_id: int, clip_id: int, out_path: Path, version: int = 1) -> str:
@@ -872,14 +1112,21 @@ def get_clip_transcript_lines(clip_id: int) -> dict:
             raise ValueError("Parent job not found")
         cache_key = get_job_cache_key(job)
         words = _ensure_transcript(job, cache_key)
-        lines = _extract_clip_lines(words, clip.start_time, clip.end_time)
-        return {
-            "clip_id": clip.id,
-            "start_time": clip.start_time,
-            "end_time": clip.end_time,
-            "full_text": " ".join(line["text"] for line in lines),
-            "lines": lines,
-        }
+        start_time = clip.start_time
+        end_time = clip.end_time
+        local_raw = resolve_raw_video_path(job)
+        src: Path | str | None = local_raw or job.raw_blob_url or clip.output_path
+
+    if not words and src:
+        words = _transcribe_clip_slice(src, start_time, end_time, cache_key, clip_id)
+    lines = _extract_clip_lines(words, start_time, end_time)
+    return {
+        "clip_id": clip_id,
+        "start_time": start_time,
+        "end_time": end_time,
+        "full_text": " ".join(line["text"] for line in lines),
+        "lines": lines,
+    }
 
 
 def rewrite_clip_with_ai(clip_id: int, tone: str, instruction: str | None = None) -> Clip:
@@ -1026,6 +1273,11 @@ def rerender_single_clip(clip_id: int) -> Clip:
         hook_banner = clip.hook_banner
         job_id = job.id
         next_version = (clip.render_version or 1) + 1
+
+    if not words and caption_style != "none":
+        slice_src = local_raw or raw_blob_url
+        if slice_src:
+            words = _transcribe_clip_slice(slice_src, start, end, cache_key, clip_id)
 
     ass_name: str | None = None
     ass_content = build_ass(
@@ -1194,19 +1446,44 @@ def step_analyze(job_id: int) -> dict:
         custom_prompt = job.custom_prompt
         min_dur = float(job.min_duration or MIN_CLIP_SECONDS)
         max_dur = float(job.max_duration or MAX_CLIP_SECONDS)
-        words = _ensure_transcript(job, cache_key)
-
-    if not words:
-        raise RuntimeError("Transcript is missing; cannot analyze clips.")
+        meta = _ensure_transcript_meta(job, cache_key)
+        words = meta["words"]
+        total_dur = float(meta["duration"] or 0.0)
+        audio_blob_url = str(meta.get("audio_blob_url") or "")
 
     _set_job(job_id, status="analyzing", progress_percent=57)
-    plans = select_clips(
-        analyze_with_gemini(words, n, min_dur=min_dur, max_dur=max_dur, custom_prompt=custom_prompt),
-        words,
-        n,
-        min_dur=min_dur,
-        max_dur=max_dur,
-    )
+    if words:
+        plans = select_clips(
+            analyze_with_gemini(words, n, min_dur=min_dur, max_dur=max_dur, custom_prompt=custom_prompt),
+            words,
+            n,
+            min_dur=min_dur,
+            max_dur=max_dur,
+        )
+    elif meta.get("mode") == "gemini_audio":
+        mp3_path = TRANSCRIPTS_DIR / f"{cache_key}.mp3"
+        if not mp3_path.exists() and audio_blob_url:
+            download_to_file(audio_blob_url, mp3_path)
+        if not mp3_path.exists():
+            raise RuntimeError("Prepared audio track is missing; cannot analyze long video.")
+        plans = select_clips_audio(
+            analyze_audio_with_gemini(
+                mp3_path,
+                total_dur,
+                n,
+                min_dur=min_dur,
+                max_dur=max_dur,
+                custom_prompt=custom_prompt,
+            ),
+            total_dur,
+            n,
+            min_dur=min_dur,
+            max_dur=max_dur,
+        )
+        if ON_VERCEL:
+            mp3_path.unlink(missing_ok=True)
+    else:
+        raise RuntimeError("Transcript is missing; cannot analyze clips.")
 
     with SessionLocal() as db:
         db.query(Clip).filter(Clip.job_id == job_id).delete()
@@ -1268,6 +1545,11 @@ def step_render_clip(clip_id: int) -> dict:
         caption_style = clip.caption_style or job.caption_style or "bold_yellow"
         hook_overlay = bool(clip.hook_overlay)
         version = clip.render_version or 1
+
+    if not words and caption_style != "none":
+        slice_src = local_raw or raw_blob_url
+        if slice_src:
+            words = _transcribe_clip_slice(slice_src, start, end, cache_key, clip_id)
 
     ass_name: str | None = None
     ass_content = build_ass(

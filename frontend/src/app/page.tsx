@@ -5,6 +5,7 @@ import { upload as uploadToBlob } from "@vercel/blob/client";
 import { AlertCircle, CheckCircle2, X } from "lucide-react";
 import {
   ACTIVE_JOB_STATUSES,
+  ApiError,
   cleanupRawStorage,
   createBlobJob,
   createJob,
@@ -173,7 +174,19 @@ export default function DashboardPage() {
           }
           return next.size === prev.size ? prev : next;
         });
-      } catch {
+      } catch (err) {
+        if (!cancelled && err instanceof ApiError && err.status === 404) {
+          // Stop infinite 404 polling when container /tmp SQLite resets across deploys
+          const refreshed = await listJobs(20).catch(() => []);
+          if (cancelled) return;
+          setRecentJobs(refreshed);
+          setActiveJob(refreshed[0] ?? null);
+          setBanner({
+            type: "error",
+            text: `Job #${activeJobId} is no longer on the server (ephemeral container restarted). Please re-submit your video.`,
+          });
+          return;
+        }
         // Keep polling on transient network hiccups
       } finally {
         if (!cancelled) {
