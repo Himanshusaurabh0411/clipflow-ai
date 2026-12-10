@@ -1,22 +1,29 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { upload as uploadToBlob } from "@vercel/blob/client";
 import { AlertCircle, CheckCircle2, X } from "lucide-react";
 import {
   ACTIVE_JOB_STATUSES,
   cleanupRawStorage,
+  createBlobJob,
   createJob,
   deleteJob,
+  fetchHealth,
   fetchJob,
   fetchStorageStats,
   fetchYouTubeStatus,
+  getApiBase,
   listJobs,
   logoutYouTube,
   retryJob,
+  triggerJobWorkflow,
   uploadLocalJob,
 } from "@/lib/api";
 import type {
+  CaptionStyle,
   Clip,
+  FramingMode,
   Job,
   JobCreatePayload,
   StorageStats,
@@ -36,6 +43,7 @@ export default function DashboardPage() {
 
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
   const [cleaningStorage, setCleaningStorage] = useState(false);
+  const [isVercelBackend, setIsVercelBackend] = useState(false);
 
   const [autoSchedule, setAutoSchedule] = useState(false);
 
@@ -85,14 +93,16 @@ export default function DashboardPage() {
 
     async function bootstrap() {
       try {
-        const [status, jobs, stats] = await Promise.all([
+        const [status, jobs, stats, health] = await Promise.all([
           fetchYouTubeStatus(),
           listJobs(20),
           fetchStorageStats().catch(() => null),
+          fetchHealth().catch(() => ({ ok: true, vercel: false })),
         ]);
         if (cancelled) return;
         setAuthStatus(status);
         setRecentJobs(jobs);
+        setIsVercelBackend(Boolean(health?.vercel));
         if (stats) setStorageStats(stats);
         if (jobs.length > 0) {
           setActiveJob(jobs[0]);
@@ -104,7 +114,7 @@ export default function DashboardPage() {
             text:
               err instanceof Error
                 ? `Backend unreachable: ${err.message}`
-                : "Could not reach ClipFlow backend on port 8000.",
+                : "Could not reach ClipFlow backend.",
           });
         }
       } finally {
@@ -219,43 +229,81 @@ export default function DashboardPage() {
     }
   }, []);
 
-  const handleSubmitJob = useCallback(async (payload: JobCreatePayload) => {
-    setSubmitting(true);
-    setSubmitError(null);
-    try {
-      const created = await createJob(payload);
-      setActiveJob(created);
-      setRecentJobs((prev) => [
-        created,
-        ...prev.filter((j) => j.id !== created.id),
-      ]);
-    } catch (err) {
-      setSubmitError(
-        err instanceof Error ? err.message : "Failed to create job."
-      );
-    } finally {
-      setSubmitting(false);
-    }
-  }, []);
+  const handleSubmitJob = useCallback(
+    async (payload: JobCreatePayload) => {
+      setSubmitting(true);
+      setSubmitError(null);
+      try {
+        const created = await createJob(payload);
+        setActiveJob(created);
+        setRecentJobs((prev) => [
+          created,
+          ...prev.filter((j) => j.id !== created.id),
+        ]);
+        if (isVercelBackend || getApiBase() === "") {
+          await triggerJobWorkflow(created.id);
+        }
+      } catch (err) {
+        setSubmitError(
+          err instanceof Error ? err.message : "Failed to create job."
+        );
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [isVercelBackend]
+  );
 
-  const handleUploadJob = useCallback(async (formData: FormData) => {
-    setSubmitting(true);
-    setSubmitError(null);
-    try {
-      const created = await uploadLocalJob(formData);
-      setActiveJob(created);
-      setRecentJobs((prev) => [
-        created,
-        ...prev.filter((j) => j.id !== created.id),
-      ]);
-    } catch (err) {
-      setSubmitError(
-        err instanceof Error ? err.message : "Failed to upload video."
-      );
-    } finally {
-      setSubmitting(false);
-    }
-  }, []);
+  const handleUploadJob = useCallback(
+    async (formData: FormData) => {
+      setSubmitting(true);
+      setSubmitError(null);
+      try {
+        let created: Job;
+        const useBlobClient = isVercelBackend || getApiBase() === "";
+        const fileEntry = formData.get("file");
+
+        if (useBlobClient && fileEntry instanceof File) {
+          const blob = await uploadToBlob(`raw/${fileEntry.name}`, fileEntry, {
+            access: "public",
+            handleUploadUrl: "/api/blob/upload",
+            multipart: fileEntry.size > 10 * 1024 * 1024,
+          });
+          created = await createBlobJob({
+            blob_url: blob.url,
+            filename: fileEntry.name,
+            clip_count: Number(formData.get("clip_count") || 3),
+            framing_mode: (formData.get("framing_mode") || "center_crop") as FramingMode,
+            caption_style: (formData.get("caption_style") || "bold_yellow") as CaptionStyle,
+            hook_overlay: formData.get("hook_overlay") !== "false",
+            custom_prompt: (formData.get("custom_prompt") as string | null) || null,
+            min_duration: Number(formData.get("min_duration") || 30),
+            max_duration: Number(formData.get("max_duration") || 58),
+            auto_schedule: formData.get("auto_schedule") === "true",
+          });
+          await triggerJobWorkflow(created.id);
+        } else {
+          created = await uploadLocalJob(formData);
+          if (useBlobClient) {
+            await triggerJobWorkflow(created.id);
+          }
+        }
+
+        setActiveJob(created);
+        setRecentJobs((prev) => [
+          created,
+          ...prev.filter((j) => j.id !== created.id),
+        ]);
+      } catch (err) {
+        setSubmitError(
+          err instanceof Error ? err.message : "Failed to upload video."
+        );
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [isVercelBackend]
+  );
 
   const handleSelectJob = useCallback(async (job: Job) => {
     setActiveJob(job);
@@ -285,18 +333,24 @@ export default function DashboardPage() {
     }
   }, []);
 
-  const handleRetryJob = useCallback(async (jobId: number) => {
-    try {
-      const retried = await retryJob(jobId);
-      setActiveJob((prev) => (prev?.id === jobId ? retried : prev));
-      setRecentJobs((prev) => prev.map((j) => (j.id === jobId ? retried : j)));
-    } catch (err) {
-      setBanner({
-        type: "error",
-        text: err instanceof Error ? err.message : "Failed to retry job.",
-      });
-    }
-  }, []);
+  const handleRetryJob = useCallback(
+    async (jobId: number) => {
+      try {
+        const retried = await retryJob(jobId);
+        setActiveJob((prev) => (prev?.id === jobId ? retried : prev));
+        setRecentJobs((prev) => prev.map((j) => (j.id === jobId ? retried : j)));
+        if (isVercelBackend || getApiBase() === "") {
+          await triggerJobWorkflow(retried.id);
+        }
+      } catch (err) {
+        setBanner({
+          type: "error",
+          text: err instanceof Error ? err.message : "Failed to retry job.",
+        });
+      }
+    },
+    [isVercelBackend]
+  );
 
   const handleDeleteJob = useCallback(
     async (jobId: number) => {

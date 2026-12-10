@@ -26,6 +26,25 @@ class JobCreate(BaseModel):
         return self
 
 
+class BlobJobCreate(BaseModel):
+    blob_url: str
+    filename: str = "upload.mp4"
+    clip_count: int = Field(default=3, ge=1, le=5)
+    framing_mode: str = Field(default="center_crop", pattern=FRAMING_MODE_PATTERN)
+    caption_style: str = Field(default="bold_yellow", pattern=CAPTION_STYLE_PATTERN)
+    hook_overlay: bool = True
+    custom_prompt: str | None = Field(default=None, max_length=400)
+    min_duration: float = Field(default=30.0, ge=10.0, le=50.0)
+    max_duration: float = Field(default=58.0, ge=15.0, le=59.0)
+    auto_schedule: bool = False
+
+    @model_validator(mode="after")
+    def _validate_duration_bounds(self):
+        if self.max_duration < self.min_duration + 5.0:
+            raise ValueError("max_duration must be at least 5 seconds greater than min_duration.")
+        return self
+
+
 class ClipOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

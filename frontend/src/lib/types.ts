@@ -73,6 +73,19 @@ export interface JobCreatePayload {
   auto_schedule: boolean;
 }
 
+export interface BlobJobCreatePayload {
+  blob_url: string;
+  filename: string;
+  clip_count: number;
+  framing_mode: FramingMode;
+  caption_style: CaptionStyle;
+  hook_overlay: boolean;
+  custom_prompt?: string | null;
+  min_duration: number;
+  max_duration: number;
+  auto_schedule: boolean;
+}
+
 export interface ClipUpdatePayload {
   title?: string;
   description?: string;

@@ -1,11 +1,12 @@
 import logging
 import re
+import secrets
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import (
-    BackgroundTasks, Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile,
+    BackgroundTasks, Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
@@ -13,15 +14,19 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 import youtube_service as yt
+from blob_storage import delete_urls
 from config import (
-    CLIPS_DIR, CORS_ORIGINS, FRONTEND_URL, RAW_DIR, SUBS_DIR,
-    TRANSCRIPTS_DIR, YOUTUBE_REDIRECT_URI, resolve_clip_path,
+    CLIPS_DIR, CORS_ORIGINS, FRONTEND_URL, INTERNAL_JOB_SECRET, ON_VERCEL,
+    RAW_DIR, SUBS_DIR, TRANSCRIPTS_DIR, YOUTUBE_REDIRECT_URI, resolve_clip_path,
 )
 from database import SessionLocal, get_db, init_db
 from models import Clip, Job
-from pipeline import get_job_cache_key, rerender_single_clip, run_pipeline
+from pipeline import (
+    get_job_cache_key, mark_job_failed, rerender_single_clip, run_pipeline,
+    step_analyze, step_download, step_finalize, step_render_clip, step_transcribe,
+)
 from schemas import (
-    BatchScheduleRequest, ClipOut, ClipRerenderRequest, ClipUpdate,
+    BatchScheduleRequest, BlobJobCreate, ClipOut, ClipRerenderRequest, ClipUpdate,
     JobCreate, JobOut, ScheduleClipOut, ScheduleClipRequest, StorageStatsOut,
 )
 from utils import extract_youtube_id, to_naive_utc
@@ -36,12 +41,13 @@ ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    with SessionLocal() as db:  # jobs interrupted by a restart can never finish
-        db.query(Job).filter(Job.status.in_(ACTIVE)).update(
-            {"status": "failed", "error_message": "Interrupted by a server restart."},
-            synchronize_session=False,
-        )
-        db.commit()
+    if not ON_VERCEL:
+        with SessionLocal() as db:  # local jobs interrupted by a restart can never finish
+            db.query(Job).filter(Job.status.in_(ACTIVE)).update(
+                {"status": "failed", "error_message": "Interrupted by a server restart."},
+                synchronize_session=False,
+            )
+            db.commit()
     yield
 
 
@@ -86,7 +92,41 @@ def create_job(body: JobCreate, tasks: BackgroundTasks, db: Session = Depends(ge
     db.add(job)
     db.commit()
     db.refresh(job)
-    tasks.add_task(run_pipeline, job.id)
+    if not ON_VERCEL:
+        tasks.add_task(run_pipeline, job.id)
+    return JobOut.model_validate(job)
+
+
+@app.post("/api/jobs/upload-blob", response_model=JobOut)
+def create_blob_job(body: BlobJobCreate, tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    if not body.blob_url.startswith(("http://", "https://")):
+        raise HTTPException(422, "Invalid blob_url.")
+    orig_name = Path(body.filename or "upload.mp4").name
+    ext = Path(orig_name).suffix.lower() or ".mp4"
+    if ext not in ALLOWED_VIDEO_EXTS:
+        raise HTTPException(422, f"Unsupported video format '{ext}'. Use MP4, MOV, MKV, or WebM.")
+
+    job = Job(
+        youtube_url=f"local://{orig_name}",
+        video_title=Path(orig_name).stem[:500] or "Local Video",
+        clip_count=body.clip_count,
+        framing_mode=body.framing_mode,
+        caption_style=body.caption_style,
+        hook_overlay=body.hook_overlay,
+        custom_prompt=body.custom_prompt.strip() if body.custom_prompt else None,
+        min_duration=body.min_duration,
+        max_duration=body.max_duration,
+        auto_schedule=body.auto_schedule,
+        raw_blob_url=body.blob_url,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    job.source_video_id = f"local_{job.id}"
+    db.commit()
+    db.refresh(job)
+    if not ON_VERCEL:
+        tasks.add_task(run_pipeline, job.id)
     return JobOut.model_validate(job)
 
 
@@ -147,7 +187,8 @@ def upload_local_job(
     job.source_video_id = f"local_{job.id}"
     db.commit()
     db.refresh(job)
-    tasks.add_task(run_pipeline, job.id)
+    if not ON_VERCEL:
+        tasks.add_task(run_pipeline, job.id)
     return JobOut.model_validate(job)
 
 
@@ -177,7 +218,8 @@ def retry_job(job_id: int, tasks: BackgroundTasks, db: Session = Depends(get_db)
     job.error_message = None
     db.commit()
     db.refresh(job)
-    tasks.add_task(run_pipeline, job.id)
+    if not ON_VERCEL:
+        tasks.add_task(run_pipeline, job.id)
     return JobOut.model_validate(job)
 
 
@@ -190,10 +232,14 @@ def delete_job(job_id: int, db: Session = Depends(get_db)):
         raise HTTPException(409, "Cannot delete a job while it is still processing.")
 
     cache_key = get_job_cache_key(job)
+    blob_urls_to_delete: list[str] = []
     for clip in job.clips:
-        clip_path = resolve_clip_path(clip.output_path)
-        if clip_path is not None:
-            clip_path.unlink(missing_ok=True)
+        if clip.output_path and clip.output_path.startswith(("http://", "https://")):
+            blob_urls_to_delete.append(clip.output_path)
+        else:
+            clip_path = resolve_clip_path(clip.output_path)
+            if clip_path is not None:
+                clip_path.unlink(missing_ok=True)
         (SUBS_DIR / f"clip_{clip.id}.ass").unlink(missing_ok=True)
 
     other_refs = (
@@ -203,9 +249,15 @@ def delete_job(job_id: int, db: Session = Depends(get_db)):
         if job.source_video_id
         else 0
     )
+    if other_refs == 0:
+        if job.raw_blob_url:
+            blob_urls_to_delete.append(job.raw_blob_url)
+        if job.transcript_blob_url:
+            blob_urls_to_delete.append(job.transcript_blob_url)
 
     db.delete(job)
     db.commit()
+    delete_urls(blob_urls_to_delete)
 
     if other_refs == 0:
         (RAW_DIR / f"{cache_key}.mp4").unlink(missing_ok=True)
@@ -288,14 +340,20 @@ def _queue_schedule(
     for c in clips:
         if c.upload_status in ("scheduled", "uploaded"):
             continue
-        clip_path = resolve_clip_path(c.output_path)
-        if clip_path is None or not clip_path.exists():
+        if not c.output_path:
             raise HTTPException(409, f"Clip {c.id} has no rendered video file.")
+        if not c.output_path.startswith(("http://", "https://")):
+            clip_path = resolve_clip_path(c.output_path)
+            if clip_path is None or not clip_path.exists():
+                raise HTTPException(409, f"Clip {c.id} has no rendered video file.")
         todo.append(c.id)
     if todo:
         if not publish_now:
             yt.assign_peak_slots(db, todo)
-        tasks.add_task(yt.schedule_clips, todo, publish_now)
+        if ON_VERCEL:
+            yt.schedule_clips(todo, publish_now)
+        else:
+            tasks.add_task(yt.schedule_clips, todo, publish_now)
     return clips
 
 
@@ -420,6 +478,66 @@ def youtube_logout():
     }
 
 
+# --------------------------------------------------------------------------- internal workflow steps
+def _require_internal_secret(x_clipflow_internal: str | None = Header(default=None)) -> None:
+    if not x_clipflow_internal or not secrets.compare_digest(x_clipflow_internal, INTERNAL_JOB_SECRET):
+        raise HTTPException(401, "Unauthorized internal workflow call.")
+
+
+@app.post("/api/internal/jobs/{job_id}/download")
+def internal_step_download(job_id: int, _: None = Depends(_require_internal_secret)):
+    try:
+        return step_download(job_id)
+    except Exception as exc:
+        mark_job_failed(job_id, str(exc))
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.post("/api/internal/jobs/{job_id}/transcribe")
+def internal_step_transcribe(job_id: int, _: None = Depends(_require_internal_secret)):
+    try:
+        return step_transcribe(job_id)
+    except Exception as exc:
+        mark_job_failed(job_id, str(exc))
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.post("/api/internal/jobs/{job_id}/analyze")
+def internal_step_analyze(job_id: int, _: None = Depends(_require_internal_secret)):
+    try:
+        return step_analyze(job_id)
+    except Exception as exc:
+        mark_job_failed(job_id, str(exc))
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.post("/api/internal/clips/{clip_id}/render")
+def internal_step_render_clip(clip_id: int, _: None = Depends(_require_internal_secret)):
+    try:
+        return step_render_clip(clip_id)
+    except Exception as exc:
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.post("/api/internal/jobs/{job_id}/finalize")
+def internal_step_finalize(job_id: int, _: None = Depends(_require_internal_secret)):
+    try:
+        return step_finalize(job_id)
+    except Exception as exc:
+        mark_job_failed(job_id, str(exc))
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.post("/api/internal/jobs/{job_id}/fail")
+def internal_step_fail(
+    job_id: int,
+    body: dict = Body(default_factory=dict),
+    _: None = Depends(_require_internal_secret),
+):
+    mark_job_failed(job_id, str(body.get("error_message") or "Workflow execution failed."))
+    return {"ok": True}
+
+
 @app.get("/api/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "vercel": ON_VERCEL}

@@ -1,4 +1,5 @@
 import type {
+  BlobJobCreatePayload,
   Clip,
   ClipRerenderPayload,
   ClipUpdatePayload,
@@ -9,9 +10,26 @@ import type {
   YouTubeAuthStatus,
 } from "./types";
 
-export const API_BASE = (
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
-).replace(/\/$/, "");
+function resolveApiBase(): string {
+  const configured = process.env.NEXT_PUBLIC_API_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/$/, "");
+  }
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return "http://localhost:8000";
+    }
+    return "";
+  }
+  return "";
+}
+
+export const API_BASE = resolveApiBase();
+
+export function getApiBase(): string {
+  return resolveApiBase();
+}
 
 export const ACTIVE_JOB_STATUSES = new Set([
   "queued",
@@ -38,7 +56,7 @@ async function parseError(res: Response): Promise<string> {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${getApiBase()}${path}`, {
     ...init,
     headers: {
       ...(isFormData ? {} : { "Content-Type": "application/json" }),
@@ -59,11 +77,15 @@ export function getMediaUrl(videoUrl: string | null): string | null {
   if (videoUrl.startsWith("http://") || videoUrl.startsWith("https://")) {
     return videoUrl;
   }
-  return `${API_BASE}${videoUrl.startsWith("/") ? "" : "/"}${videoUrl}`;
+  return `${getApiBase()}${videoUrl.startsWith("/") ? "" : "/"}${videoUrl}`;
 }
 
 export function getYouTubeLoginUrl(): string {
-  return `${API_BASE}/api/auth/youtube/login`;
+  return `${getApiBase()}/api/auth/youtube/login`;
+}
+
+export function fetchHealth(): Promise<{ ok: boolean; vercel?: boolean }> {
+  return request<{ ok: boolean; vercel?: boolean }>("/api/health");
 }
 
 export function fetchYouTubeStatus(): Promise<YouTubeAuthStatus> {
@@ -81,6 +103,25 @@ export function createJob(payload: JobCreatePayload): Promise<Job> {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export function createBlobJob(payload: BlobJobCreatePayload): Promise<Job> {
+  return request<Job>("/api/jobs/upload-blob", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function triggerJobWorkflow(jobId: number): Promise<void> {
+  const res = await fetch("/api/jobs/run", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jobId }),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
 }
 
 export function uploadLocalJob(formData: FormData): Promise<Job> {

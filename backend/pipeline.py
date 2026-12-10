@@ -15,9 +15,12 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
+from blob_storage import (
+    download_bytes, download_to_file, is_blob_enabled, upload_bytes, upload_file,
+)
 from config import (
     CLIPS_DIR, GEMINI_API_KEYS, GEMINI_MODEL, MAX_CLIP_SECONDS, MAX_RENDER_WORKERS,
-    MIN_CLIP_SECONDS, RAW_DIR, SUBS_DIR, TRANSCRIPTS_DIR, WHISPER_MODEL,
+    MIN_CLIP_SECONDS, ON_VERCEL, RAW_DIR, SUBS_DIR, TRANSCRIPTS_DIR, WHISPER_MODEL,
 )
 from database import SessionLocal
 from models import Clip, Job
@@ -632,6 +635,45 @@ def render_clip(
     raise RuntimeError(f"ffmpeg failed: {last_err}")
 
 
+def _ensure_raw_video(job: Job) -> Path:
+    """Return local raw video path, downloading from Vercel Blob if needed."""
+    local = resolve_raw_video_path(job)
+    if local is not None:
+        return local
+    if job.raw_blob_url:
+        cache_key = get_job_cache_key(job)
+        dest = RAW_DIR / f"{cache_key}.mp4"
+        return download_to_file(job.raw_blob_url, dest)
+    raise FileNotFoundError(
+        "Source video file is no longer in raw cache; cannot process or re-render."
+    )
+
+
+def _ensure_transcript(job: Job, cache_key: str) -> list[Word]:
+    cached = load_cached_transcript(cache_key)
+    if cached is not None:
+        return cached[0]
+    if job.transcript_blob_url:
+        raw_json = download_bytes(job.transcript_blob_url).decode("utf-8")
+        (TRANSCRIPTS_DIR / f"{cache_key}.json").write_text(raw_json, encoding="utf-8")
+        payload = json.loads(raw_json)
+        return [Word(float(w["s"]), float(w["e"]), str(w["w"])) for w in payload["words"]]
+    return []
+
+
+def _store_rendered_clip(job_id: int, clip_id: int, out_path: Path, version: int = 1) -> str:
+    if is_blob_enabled():
+        url = upload_file(
+            out_path,
+            f"clips/{job_id}_{clip_id}_v{version}.mp4",
+            content_type="video/mp4",
+            add_random_suffix=False,
+        )
+        out_path.unlink(missing_ok=True)
+        return url
+    return f"storage/clips/{out_path.name}"
+
+
 def rerender_single_clip(clip_id: int) -> Clip:
     """Re-cut and re-burn captions for an existing clip using cached raw media & transcript."""
     with SessionLocal() as db:
@@ -642,20 +684,16 @@ def rerender_single_clip(clip_id: int) -> Clip:
         if job is None:
             raise ValueError("Parent job not found")
         cache_key = get_job_cache_key(job)
-        raw_path = resolve_raw_video_path(job)
-        if raw_path is None:
-            raise FileNotFoundError(
-                "Source video file is no longer in raw cache; cannot re-render this clip."
-            )
+        raw_path = _ensure_raw_video(job)
+        words = _ensure_transcript(job, cache_key)
         start, end = clip.start_time, clip.end_time
         caption_style = clip.caption_style
         framing_mode = clip.framing_mode
         hook_overlay = clip.hook_overlay
         hook_banner = clip.hook_banner
         job_id = job.id
+        next_version = (clip.render_version or 1) + 1
 
-    cached = load_cached_transcript(cache_key)
-    words = cached[0] if cached is not None else []
     ass_name: str | None = None
     ass_content = build_ass(
         words, start, end,
@@ -672,73 +710,109 @@ def rerender_single_clip(clip_id: int) -> Clip:
 
     out = CLIPS_DIR / f"{job_id}_{clip_id}.mp4"
     render_clip(raw_path, ass_name, start, end, out, framing_mode)
+    stored_path = _store_rendered_clip(job_id, clip_id, out, version=next_version)
 
     with SessionLocal() as db:
         db_clip = db.get(Clip, clip_id)
         if db_clip is None:
             raise ValueError("Clip was deleted during re-render")
-        db_clip.output_path = f"storage/clips/{out.name}"
-        db_clip.render_version = (db_clip.render_version or 1) + 1
+        db_clip.output_path = stored_path
+        db_clip.render_version = next_version
         db.commit()
         db.refresh(db_clip)
         return db_clip
 
 
-# --------------------------------------------------------------------------- orchestration
-def run_pipeline(job_id: int) -> None:
-    with _PIPELINE_LOCK:
-        try:
-            _run(job_id)
-        except Exception as exc:
-            log.exception("Job %s failed", job_id)
-            _set_job(job_id, status="failed", error_message=str(exc)[:2000])
+# --------------------------------------------------------------------------- step orchestration
+def mark_job_failed(job_id: int, error_message: str) -> None:
+    _set_job(job_id, status="failed", error_message=error_message[:2000])
 
 
-def _render_one_job_clip(
-    job_id: int,
-    clip_id: int,
-    video: Path,
-    words: list[Word],
-    mode: str,
-    caption_style: str,
-    hook_overlay: bool,
-) -> int:
-    with SessionLocal() as db:
-        clip = db.get(Clip, clip_id)
-        if clip is None:
-            raise RuntimeError(f"Clip {clip_id} disappeared")
-        start, end, hook_banner = clip.start_time, clip.end_time, clip.hook_banner
-
-    ass_name: str | None = None
-    ass_content = build_ass(
-        words, start, end,
-        caption_style=caption_style,
-        hook_overlay=hook_overlay,
-        hook_banner=hook_banner,
-    )
-    ass_path = SUBS_DIR / f"clip_{clip_id}.ass"
-    if ass_content is not None:
-        ass_path.write_text(ass_content, encoding="utf-8")
-        ass_name = ass_path.name
-    else:
-        ass_path.unlink(missing_ok=True)
-
-    out = CLIPS_DIR / f"{job_id}_{clip_id}.mp4"
-    render_clip(video, ass_name, start, end, out, mode)
-    with SessionLocal() as db:
-        db.query(Clip).filter(Clip.id == clip_id).update(
-            {"output_path": f"storage/clips/{out.name}"}
-        )
-        db.commit()
-    return clip_id
-
-
-def _run(job_id: int) -> None:
+def step_download(job_id: int) -> dict:
     with SessionLocal() as db:
         job = db.get(Job, job_id)
         if job is None:
-            return
+            raise ValueError(f"Job {job_id} not found")
         url = job.youtube_url
+        cache_key = get_job_cache_key(job)
+        raw_blob_url = job.raw_blob_url
+        existing_local = resolve_raw_video_path(job) if url.startswith("local://") else None
+
+    _set_job(job_id, status="downloading", progress_percent=5, error_message=None)
+
+    if raw_blob_url:
+        _set_job(job_id, status="transcribing", progress_percent=20)
+        return {"job_id": job_id, "raw_blob_url": raw_blob_url}
+
+    if url.startswith("local://"):
+        if existing_local is None:
+            raise RuntimeError("Uploaded source video is no longer in raw cache; please upload it again.")
+        video = existing_local
+        title = None
+    else:
+        title, video = download_video(url, job_id, cache_key)
+
+    fields: dict = {"status": "transcribing", "progress_percent": 20}
+    if title:
+        fields["video_title"] = title[:500]
+
+    if is_blob_enabled():
+        raw_blob_url = upload_file(
+            video,
+            f"raw/{cache_key}{video.suffix or '.mp4'}",
+            content_type="video/mp4",
+            add_random_suffix=False,
+        )
+        fields["raw_blob_url"] = raw_blob_url
+        if ON_VERCEL:
+            video.unlink(missing_ok=True)
+
+    _set_job(job_id, **fields)
+    return {"job_id": job_id, "raw_blob_url": raw_blob_url}
+
+
+def step_transcribe(job_id: int) -> dict:
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        if job is None:
+            raise ValueError(f"Job {job_id} not found")
+        cache_key = get_job_cache_key(job)
+        existing_transcript_url = job.transcript_blob_url
+
+    _set_job(job_id, status="transcribing", progress_percent=22)
+
+    if existing_transcript_url:
+        _set_job(job_id, status="analyzing", progress_percent=55)
+        return {"job_id": job_id, "transcript_blob_url": existing_transcript_url}
+
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        video = _ensure_raw_video(job)
+
+    words, _duration = transcribe(video, job_id, cache_key)
+    transcript_file = TRANSCRIPTS_DIR / f"{cache_key}.json"
+    transcript_blob_url = existing_transcript_url
+    if is_blob_enabled() and transcript_file.exists():
+        transcript_blob_url = upload_bytes(
+            transcript_file.read_bytes(),
+            f"transcripts/{cache_key}.json",
+            content_type="application/json",
+            add_random_suffix=False,
+        )
+
+    fields: dict = {"status": "analyzing", "progress_percent": 55}
+    if transcript_blob_url:
+        fields["transcript_blob_url"] = transcript_blob_url
+    _set_job(job_id, **fields)
+    return {"job_id": job_id, "transcript_blob_url": transcript_blob_url}
+
+
+def step_analyze(job_id: int) -> dict:
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        if job is None:
+            raise ValueError(f"Job {job_id} not found")
+        cache_key = get_job_cache_key(job)
         n = job.clip_count
         mode = job.framing_mode
         caption_style = job.caption_style or "bold_yellow"
@@ -746,22 +820,10 @@ def _run(job_id: int) -> None:
         custom_prompt = job.custom_prompt
         min_dur = float(job.min_duration or MIN_CLIP_SECONDS)
         max_dur = float(job.max_duration or MAX_CLIP_SECONDS)
-        auto = job.auto_schedule
-        cache_key = get_job_cache_key(job)
-        existing_local = resolve_raw_video_path(job) if url.startswith("local://") else None
+        words = _ensure_transcript(job, cache_key)
 
-    _set_job(job_id, status="downloading", progress_percent=5, error_message=None)
-    if url.startswith("local://"):
-        if existing_local is None:
-            raise RuntimeError("Uploaded source video is no longer in raw cache; please upload it again.")
-        video = existing_local
-        _set_job(job_id, progress_percent=20)
-    else:
-        title, video = download_video(url, job_id, cache_key)
-        _set_job(job_id, video_title=title[:500], progress_percent=20)
-
-    _set_job(job_id, status="transcribing", progress_percent=20)
-    words, _duration = transcribe(video, job_id, cache_key)
+    if not words:
+        raise RuntimeError("Transcript is missing; cannot analyze clips.")
 
     _set_job(job_id, status="analyzing", progress_percent=57)
     plans = select_clips(
@@ -771,7 +833,6 @@ def _run(job_id: int) -> None:
         min_dur=min_dur,
         max_dur=max_dur,
     )
-    _set_job(job_id, progress_percent=65)
 
     with SessionLocal() as db:
         db.query(Clip).filter(Clip.job_id == job_id).delete()
@@ -799,37 +860,80 @@ def _run(job_id: int) -> None:
         clip_ids = [r.id for r in rows]
 
     _set_job(job_id, status="rendering", progress_percent=65)
-    rendered: list[int] = []
-    workers = min(MAX_RENDER_WORKERS, max(1, len(clip_ids)))
-    done_count = 0
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(
-                _render_one_job_clip,
-                job_id, cid, video, words, mode, caption_style, hook_overlay,
-            ): cid
-            for cid in clip_ids
-        }
-        for fut in as_completed(futures):
-            cid = futures[fut]
-            done_count += 1
-            try:
-                fut.result()
-                rendered.append(cid)
-            except Exception:
-                log.exception("Render failed for clip %s", cid)
-                with SessionLocal() as db:
-                    db.query(Clip).filter(Clip.id == cid).delete()
-                    db.commit()
-            _set_job(job_id, progress_percent=65 + int(35 * done_count / len(clip_ids)))
+    return {"job_id": job_id, "clip_ids": clip_ids}
 
-    if not rendered:
-        raise RuntimeError("All clip renders failed. Check that ffmpeg has libass (brew install ffmpeg).")
 
-    # Pre-fill peak-time slots so the review grid shows suggested publish times.
+def step_render_clip(clip_id: int) -> dict:
+    with SessionLocal() as db:
+        clip = db.get(Clip, clip_id)
+        if clip is None:
+            raise RuntimeError(f"Clip {clip_id} disappeared")
+        job = db.get(Job, clip.job_id)
+        if job is None:
+            raise RuntimeError(f"Job {clip.job_id} disappeared")
+        job_id = job.id
+        cache_key = get_job_cache_key(job)
+        video = _ensure_raw_video(job)
+        words = _ensure_transcript(job, cache_key)
+        start, end, hook_banner = clip.start_time, clip.end_time, clip.hook_banner
+        mode = clip.framing_mode or job.framing_mode or "center_crop"
+        caption_style = clip.caption_style or job.caption_style or "bold_yellow"
+        hook_overlay = bool(clip.hook_overlay)
+        version = clip.render_version or 1
+
+    ass_name: str | None = None
+    ass_content = build_ass(
+        words, start, end,
+        caption_style=caption_style,
+        hook_overlay=hook_overlay,
+        hook_banner=hook_banner,
+    )
+    ass_path = SUBS_DIR / f"clip_{clip_id}.ass"
+    if ass_content is not None:
+        ass_path.write_text(ass_content, encoding="utf-8")
+        ass_name = ass_path.name
+    else:
+        ass_path.unlink(missing_ok=True)
+
+    out = CLIPS_DIR / f"{job_id}_{clip_id}.mp4"
+    try:
+        render_clip(video, ass_name, start, end, out, mode)
+    except Exception:
+        log.exception("Render failed for clip %s", clip_id)
+        with SessionLocal() as db:
+            db.query(Clip).filter(Clip.id == clip_id).delete()
+            db.commit()
+        return {"clip_id": clip_id, "rendered": False}
+
+    stored_path = _store_rendered_clip(job_id, clip_id, out, version=version)
+    with SessionLocal() as db:
+        db.query(Clip).filter(Clip.id == clip_id).update({"output_path": stored_path})
+        total = db.query(Clip).filter(Clip.job_id == job_id).count()
+        done = db.query(Clip).filter(Clip.job_id == job_id, Clip.output_path.is_not(None)).count()
+        db.commit()
+
+    if total > 0:
+        _set_job(job_id, progress_percent=65 + int(34 * done / total))
+    return {"clip_id": clip_id, "rendered": True, "output_path": stored_path}
+
+
+def step_finalize(job_id: int) -> dict:
     from youtube_service import assign_peak_slots, is_authenticated, schedule_clips
 
     with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        if job is None:
+            raise ValueError(f"Job {job_id} not found")
+        auto = job.auto_schedule
+        rendered = [
+            c.id
+            for c in db.query(Clip)
+            .filter(Clip.job_id == job_id, Clip.output_path.is_not(None))
+            .order_by(Clip.id)
+            .all()
+        ]
+        if not rendered:
+            raise RuntimeError("All clip renders failed. Check that ffmpeg has libass.")
         assign_peak_slots(db, rendered)
 
     _set_job(job_id, status="completed", progress_percent=100)
@@ -839,3 +943,29 @@ def _run(job_id: int) -> None:
             schedule_clips(rendered)
         else:
             _set_job(job_id, error_message="Auto-pilot: YouTube is not connected, clips were not uploaded.")
+
+    return {"job_id": job_id, "status": "completed", "clip_ids": rendered}
+
+
+def run_pipeline(job_id: int) -> None:
+    with _PIPELINE_LOCK:
+        try:
+            _run(job_id)
+        except Exception as exc:
+            log.exception("Job %s failed", job_id)
+            mark_job_failed(job_id, str(exc))
+
+
+def _run(job_id: int) -> None:
+    step_download(job_id)
+    step_transcribe(job_id)
+    analysis = step_analyze(job_id)
+    clip_ids = analysis["clip_ids"]
+
+    workers = min(MAX_RENDER_WORKERS, max(1, len(clip_ids)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(step_render_clip, cid) for cid in clip_ids]
+        for fut in as_completed(futures):
+            fut.result()
+
+    step_finalize(job_id)

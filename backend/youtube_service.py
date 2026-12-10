@@ -1,8 +1,10 @@
 """YouTube OAuth, peak-time slot engine, and scheduled uploads."""
 import json
 import logging
+import tempfile
 import threading
 from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from google.auth.transport.requests import Request
@@ -16,7 +18,7 @@ from config import (
     YOUTUBE_REDIRECT_URI, YOUTUBE_SCOPES, resolve_clip_path,
 )
 from database import SessionLocal
-from models import Clip, Job
+from models import AppKV, Clip, Job
 from utils import iso_utc, utc_now_naive
 
 log = logging.getLogger("clipflow.youtube")
@@ -25,9 +27,64 @@ IST = ZoneInfo("Asia/Kolkata")
 PEAK_SLOTS_IST = [time(12, 30), time(18, 0), time(21, 0)]
 MIN_LEAD_MINUTES = 20  # YouTube needs publishAt comfortably in the future
 
-_pending_flows: dict[str, Flow] = {}
 _upload_lock = threading.Lock()
 _channel_cache: dict[str, dict[str, str | None]] = {}
+
+_TOKEN_KV_KEY = "youtube_oauth_token"
+_STATE_KV_PREFIX = "youtube_oauth_state:"
+
+
+# --------------------------------------------------------------------------- DB KV helpers
+def _kv_get(key: str) -> str | None:
+    try:
+        with SessionLocal() as db:
+            row = db.get(AppKV, key)
+            return row.value if row is not None else None
+    except Exception as exc:
+        log.warning("KV get(%s) failed: %s", key, exc)
+        return None
+
+
+def _kv_set(key: str, value: str) -> None:
+    with SessionLocal() as db:
+        row = db.get(AppKV, key)
+        if row is None:
+            db.add(AppKV(key=key, value=value, updated_at=utc_now_naive()))
+        else:
+            row.value = value
+            row.updated_at = utc_now_naive()
+        db.commit()
+
+
+def _kv_pop(key: str) -> str | None:
+    with SessionLocal() as db:
+        row = db.get(AppKV, key)
+        if row is None:
+            return None
+        val = row.value
+        db.delete(row)
+        db.commit()
+        return val
+
+
+def _save_token_json(token_json: str) -> None:
+    try:
+        _kv_set(_TOKEN_KV_KEY, token_json)
+    except Exception as exc:
+        log.warning("Failed to save token to DB: %s", exc)
+    try:
+        TOKEN_FILE.write_text(token_json, encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _load_token_json() -> str | None:
+    val = _kv_get(_TOKEN_KV_KEY)
+    if val:
+        return val
+    if TOKEN_FILE.exists():
+        return TOKEN_FILE.read_text(encoding="utf-8")
+    return None
 
 
 # --------------------------------------------------------------------------- OAuth
@@ -56,29 +113,33 @@ def start_login() -> str:
     url, state = flow.authorization_url(
         access_type="offline", prompt="consent", include_granted_scopes="true"
     )
-    _pending_flows[state] = flow  # keeps the PKCE verifier for the callback
+    _kv_set(f"{_STATE_KV_PREFIX}{state}", json.dumps({"code_verifier": flow.code_verifier}))
     return url
 
 
 def finish_login(state: str, authorization_response: str) -> None:
-    flow = _pending_flows.pop(state, None)
-    if flow is None:
+    raw_state = _kv_pop(f"{_STATE_KV_PREFIX}{state}")
+    if raw_state is None:
         raise ValueError("Unknown or expired OAuth state. Start the login again.")
+    saved = json.loads(raw_state)
+    flow = _new_flow()
+    flow.code_verifier = saved.get("code_verifier")
     flow.fetch_token(authorization_response=authorization_response)
-    TOKEN_FILE.write_text(flow.credentials.to_json())
+    _save_token_json(flow.credentials.to_json())
     _channel_cache.clear()
 
 
 def get_credentials() -> Credentials | None:
-    if not TOKEN_FILE.exists():
+    raw = _load_token_json()
+    if not raw:
         return None
-    creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), YOUTUBE_SCOPES)
+    creds = Credentials.from_authorized_user_info(json.loads(raw), YOUTUBE_SCOPES)
     if creds.valid:
         return creds
     if creds.refresh_token:
         try:
             creds.refresh(Request())
-            TOKEN_FILE.write_text(creds.to_json())
+            _save_token_json(creds.to_json())
             return creds
         except Exception as exc:
             log.warning("Token refresh failed: %s", exc)
@@ -121,6 +182,10 @@ def get_channel_info(creds: Credentials | None = None) -> dict[str, str | None] 
 
 
 def logout() -> None:
+    try:
+        _kv_pop(_TOKEN_KV_KEY)
+    except Exception:
+        pass
     TOKEN_FILE.unlink(missing_ok=True)
     _channel_cache.clear()
 
@@ -165,6 +230,8 @@ def assign_peak_slots(db, clip_ids: list[int], force: bool = False) -> None:
 
 # --------------------------------------------------------------------------- upload
 def _upload_one(creds: Credentials, clip: Clip, publish_now: bool = False) -> str:
+    from blob_storage import download_to_file
+
     youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
     tags = [h.lstrip("#") for h in (clip.hashtags or [])]
     hashtag_line = " ".join(h if h.startswith("#") else f"#{h}" for h in (clip.hashtags or []))
@@ -188,18 +255,32 @@ def _upload_one(creds: Credentials, clip: Clip, publish_now: bool = False) -> st
         },
         "status": status_body,
     }
-    clip_path = resolve_clip_path(clip.output_path)
-    if clip_path is None or not clip_path.exists():
-        raise RuntimeError("Rendered clip file is missing.")
-    media = MediaFileUpload(
-        str(clip_path), mimetype="video/mp4",
-        chunksize=8 * 1024 * 1024, resumable=True,
-    )
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    response = None
-    while response is None:
-        _status, response = request.next_chunk()
-    return response["id"]
+
+    tmp_file: Path | None = None
+    if clip.output_path and clip.output_path.startswith(("http://", "https://")):
+        tmp_dir = Path(tempfile.gettempdir())
+        tmp_file = tmp_dir / f"yt_upload_{clip.id}.mp4"
+        download_to_file(clip.output_path, tmp_file)
+        local_path = tmp_file
+    else:
+        resolved = resolve_clip_path(clip.output_path)
+        if resolved is None or not resolved.exists():
+            raise RuntimeError("Rendered clip file is missing.")
+        local_path = resolved
+
+    try:
+        media = MediaFileUpload(
+            str(local_path), mimetype="video/mp4",
+            chunksize=8 * 1024 * 1024, resumable=True,
+        )
+        request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+        response = None
+        while response is None:
+            _status, response = request.next_chunk()
+        return response["id"]
+    finally:
+        if tmp_file is not None:
+            tmp_file.unlink(missing_ok=True)
 
 
 def schedule_clips(clip_ids: list[int], publish_now: bool = False) -> None:

@@ -31,6 +31,8 @@ class Job(Base):
     custom_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     min_duration: Mapped[float] = mapped_column(Float, default=30.0)
     max_duration: Mapped[float] = mapped_column(Float, default=58.0)
+    raw_blob_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    transcript_blob_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive)
 
     clips: Mapped[list["Clip"]] = relationship(
@@ -56,7 +58,7 @@ class Clip(Base):
     framing_mode: Mapped[str] = mapped_column(String(30), default="center_crop")
     hook_overlay: Mapped[bool] = mapped_column(Boolean, default=True)
     render_version: Mapped[int] = mapped_column(Integer, default=1)
-    output_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    output_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     scheduled_publish_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # naive UTC
     youtube_video_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
     upload_status: Mapped[str] = mapped_column(String(20), default="pending")
@@ -67,4 +69,15 @@ class Clip(Base):
     def video_url(self) -> str | None:
         if not self.output_path:
             return None
+        if self.output_path.startswith(("http://", "https://")):
+            sep = "&" if "?" in self.output_path else "?"
+            return f"{self.output_path}{sep}v={self.render_version or 1}"
         return f"/media/clips/{Path(self.output_path).name}?v={self.render_version or 1}"
+
+
+class AppKV(Base):
+    __tablename__ = "app_kv"
+
+    key: Mapped[str] = mapped_column(String(200), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive)
