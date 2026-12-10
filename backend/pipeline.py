@@ -8,6 +8,7 @@ import tempfile
 import threading
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -22,7 +23,7 @@ from blob_storage import (
 from config import (
     CLIPS_DIR, GEMINI_API_KEYS, GEMINI_MODEL, MAX_CLIP_SECONDS, MAX_RENDER_WORKERS,
     MIN_CLIP_SECONDS, ON_VERCEL, RAW_DIR, SUBS_DIR, TRANSCRIPTS_DIR, WHISPER_MODEL,
-    resolve_clip_path,
+    YOUTUBE_COOKIES, resolve_clip_path,
 )
 from database import SessionLocal
 from models import Clip, Job
@@ -174,6 +175,22 @@ def _get_whisper_model():
 
 
 # --------------------------------------------------------------------------- download
+@contextmanager
+def _yt_cookie_args():
+    """Yield optional `--cookies <tmpfile>` args if YOUTUBE_COOKIES env var is configured."""
+    if not YOUTUBE_COOKIES:
+        yield []
+        return
+    fd, path_str = tempfile.mkstemp(prefix="yt_cookies_", suffix=".txt")
+    cookie_path = Path(path_str)
+    try:
+        os.write(fd, YOUTUBE_COOKIES.encode("utf-8"))
+        os.close(fd)
+        yield ["--cookies", str(cookie_path)]
+    finally:
+        cookie_path.unlink(missing_ok=True)
+
+
 def download_video(url: str, job_id: int, cache_key: str) -> tuple[str, Path]:
     out = RAW_DIR / f"{cache_key}.mp4"
     if out.exists() and out.stat().st_size > 1024:
@@ -187,22 +204,32 @@ def download_video(url: str, job_id: int, cache_key: str) -> tuple[str, Path]:
             )
         if prev and prev[0]:
             return prev[0], out
-        probe = subprocess.run(
-            ["yt-dlp", "--no-playlist", "--get-title", url],
-            capture_output=True, text=True,
-        )
+        with _yt_cookie_args() as cookie_args:
+            probe = subprocess.run(
+                ["yt-dlp", "--no-playlist", *cookie_args, "--get-title", url],
+                capture_output=True, text=True,
+            )
         title = (probe.stdout.strip().splitlines() or ["Untitled video"])[-1]
         return title, out
 
-    cmd = [
-        "yt-dlp", "--no-playlist", "-q", "--no-warnings", "--force-overwrites",
-        "--concurrent-fragments", "8",
-        "-f", YTDLP_FORMAT, "--merge-output-format", "mp4",
-        "-o", str(out), "--print", "title", "--no-simulate", url,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    with _yt_cookie_args() as cookie_args:
+        cmd = [
+            "yt-dlp", "--no-playlist", "-q", "--no-warnings", "--force-overwrites",
+            "--concurrent-fragments", "8", *cookie_args,
+            "-f", YTDLP_FORMAT, "--merge-output-format", "mp4",
+            "-o", str(out), "--print", "title", "--no-simulate", url,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0 or not out.exists():
-        raise RuntimeError(f"yt-dlp failed: {(proc.stderr or proc.stdout).strip()[-800:]}")
+        err_text = (proc.stderr or proc.stdout).strip()
+        lower = err_text.lower()
+        if "confirm you" in lower or "not a bot" in lower or "cookies" in lower:
+            raise RuntimeError(
+                "YouTube blocked this cloud server IP with a bot check. "
+                "Switch to 'Upload File' above to upload an MP4 directly (fast & works 100%), "
+                "or add YOUTUBE_COOKIES in Vercel env vars / run ClipFlow locally on your Mac."
+            )
+        raise RuntimeError(f"yt-dlp failed: {err_text[-800:]}")
     title = (proc.stdout.strip().splitlines() or ["Untitled video"])[-1]
     return title, out
 
@@ -239,14 +266,19 @@ def fetch_youtube_transcript_words(url: str, cache_key: str) -> tuple[list[Word]
     out_tpl = TRANSCRIPTS_DIR / f"{cache_key}_sub"
     for stale in TRANSCRIPTS_DIR.glob(f"{cache_key}_sub*.json3"):
         stale.unlink(missing_ok=True)
-    cmd = [
-        "yt-dlp", "--no-playlist", "-q", "--no-warnings",
-        "--skip-download", "--write-auto-sub", "--write-sub",
-        "--sub-lang", "en.*,en", "--sub-format", "json3",
-        "-o", str(out_tpl), url,
-    ]
     try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        with _yt_cookie_args() as cookie_args:
+            subprocess.run(
+                [
+                    "yt-dlp", "--no-playlist", "-q", "--no-warnings", *cookie_args,
+                    "--skip-download", "--write-auto-sub", "--write-sub",
+                    "--sub-lang", "en.*,en", "--sub-format", "json3",
+                    "-o", str(out_tpl), url,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
         candidates = sorted(TRANSCRIPTS_DIR.glob(f"{cache_key}_sub*.json3"))
         if not candidates:
             return None
@@ -291,7 +323,7 @@ def fetch_youtube_transcript_words(url: str, cache_key: str) -> tuple[list[Word]
             stale.unlink(missing_ok=True)
 
 
-def transcribe(video: Path, job_id: int, cache_key: str) -> tuple[list[Word], float]:
+def transcribe(video: Path | str, job_id: int, cache_key: str) -> tuple[list[Word], float]:
     cached = load_cached_transcript(cache_key)
     if cached is not None:
         log.info("Job %s reusing cached transcript (%s words)", job_id, len(cached[0]))
@@ -300,7 +332,7 @@ def transcribe(video: Path, job_id: int, cache_key: str) -> tuple[list[Word], fl
 
     # Extract lightweight 16kHz mono WAV so Whisper doesn't decode 1080p video frames
     tmp_wav = RAW_DIR / f"{cache_key}_{job_id}_16k.wav"
-    audio_input = video
+    audio_input: Path | str = video
     try:
         wav_proc = subprocess.run(
             [
@@ -312,6 +344,8 @@ def transcribe(video: Path, job_id: int, cache_key: str) -> tuple[list[Word], fl
         )
         if wav_proc.returncode == 0 and tmp_wav.exists() and tmp_wav.stat().st_size > 0:
             audio_input = tmp_wav
+        elif str(video).startswith(("http://", "https://")):
+            raise RuntimeError("Direct HTTP audio demux failed; falling back to local file.")
 
         model = _get_whisper_model()
         segments, info = model.transcribe(
@@ -982,7 +1016,8 @@ def rerender_single_clip(clip_id: int) -> Clip:
         if job is None:
             raise ValueError("Parent job not found")
         cache_key = get_job_cache_key(job)
-        raw_path = _ensure_raw_video(job)
+        local_raw = resolve_raw_video_path(job)
+        raw_blob_url = job.raw_blob_url
         words = _ensure_transcript(job, cache_key)
         start, end = clip.start_time, clip.end_time
         caption_style = clip.caption_style
@@ -1007,7 +1042,25 @@ def rerender_single_clip(clip_id: int) -> Clip:
         ass_path.unlink(missing_ok=True)
 
     out = CLIPS_DIR / f"{job_id}_{clip_id}.mp4"
-    render_clip(raw_path, ass_name, start, end, out, framing_mode)
+    if local_raw is not None:
+        render_clip(local_raw, ass_name, start, end, out, framing_mode)
+    elif raw_blob_url:
+        try:
+            render_clip(raw_blob_url, ass_name, start, end, out, framing_mode)
+        except Exception:
+            with SessionLocal() as db:
+                j = db.get(Job, job_id)
+                fallback = _ensure_raw_video(j) if j else None
+            if fallback is None:
+                raise
+            render_clip(fallback, ass_name, start, end, out, framing_mode)
+    else:
+        with SessionLocal() as db:
+            j = db.get(Job, job_id)
+            fallback = _ensure_raw_video(j) if j else None
+        if fallback is None:
+            raise FileNotFoundError("Source video unavailable for re-render.")
+        render_clip(fallback, ass_name, start, end, out, framing_mode)
     stored_path = _store_rendered_clip(job_id, clip_id, out, version=next_version)
 
     with SessionLocal() as db:
@@ -1090,8 +1143,26 @@ def step_transcribe(job_id: int) -> dict:
     if fast is None:
         with SessionLocal() as db:
             job = db.get(Job, job_id)
-            video = _ensure_raw_video(job)
-        transcribe(video, job_id, cache_key)
+            if job is None:
+                raise ValueError(f"Job {job_id} not found")
+            local_raw = resolve_raw_video_path(job)
+            raw_blob_url = job.raw_blob_url
+        if local_raw is not None:
+            transcribe(local_raw, job_id, cache_key)
+        elif raw_blob_url:
+            try:
+                transcribe(raw_blob_url, job_id, cache_key)
+            except Exception as exc:
+                log.info("Streaming audio demux skipped (%s); falling back to local download.", exc)
+                with SessionLocal() as db:
+                    job = db.get(Job, job_id)
+                    video = _ensure_raw_video(job)
+                transcribe(video, job_id, cache_key)
+        else:
+            with SessionLocal() as db:
+                job = db.get(Job, job_id)
+                video = _ensure_raw_video(job)
+            transcribe(video, job_id, cache_key)
 
     transcript_file = TRANSCRIPTS_DIR / f"{cache_key}.json"
     transcript_blob_url = existing_transcript_url

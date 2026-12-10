@@ -19,7 +19,7 @@ from config import (
     CLIPS_DIR, CORS_ORIGINS, FRONTEND_URL, INTERNAL_JOB_SECRET, ON_VERCEL,
     RAW_DIR, SUBS_DIR, TRANSCRIPTS_DIR, YOUTUBE_REDIRECT_URI, resolve_clip_path,
 )
-from database import SessionLocal, get_db, init_db
+from database import IS_SQLITE, SessionLocal, get_db, init_db
 from models import Clip, Job
 from pipeline import (
     extract_clip_cover_jpeg, get_clip_transcript_lines, get_job_cache_key, mark_job_failed,
@@ -597,10 +597,18 @@ def internal_step_fail(
     body: dict = Body(default_factory=dict),
     _: None = Depends(_require_internal_secret),
 ):
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        if job and job.status == "failed" and job.error_message:
+            return {"ok": True}
     mark_job_failed(job_id, str(body.get("error_message") or "Workflow execution failed."))
     return {"ok": True}
 
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "vercel": ON_VERCEL}
+    return {
+        "ok": True,
+        "vercel": ON_VERCEL,
+        "database": "sqlite" if IS_SQLITE else "postgres",
+    }

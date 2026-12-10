@@ -97,21 +97,43 @@ async function failStep(jobId: number, errorMessage: string) {
   }).catch(() => {});
 }
 
+async function checkBackendDatabaseStep() {
+  "use step";
+  try {
+    const res = await fetch(`${getBackendUrl()}/api/health`);
+    if (res.ok) {
+      const data = (await res.json()) as { database?: string };
+      return data.database === "postgres";
+    }
+  } catch {
+    // Fall back to sequential mode
+  }
+  return false;
+}
+
 export async function processVideoJobWorkflow(jobId: number) {
   "use workflow";
   console.log(`[workflow] starting job ${jobId}`);
 
   try {
+    const useParallelRenders = await checkBackendDatabaseStep();
     await downloadStep(jobId);
     await transcribeStep(jobId);
     const { clip_ids: clipIds } = await analyzeStep(jobId);
 
-    await Promise.all(clipIds.map((clipId) => renderClipStep(clipId)));
+    if (useParallelRenders) {
+      await Promise.all(clipIds.map((clipId) => renderClipStep(clipId)));
+    } else {
+      for (const clipId of clipIds) {
+        await renderClipStep(clipId);
+      }
+    }
 
     return await finalizeStep(jobId);
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Pipeline workflow failed.";
-    await failStep(jobId, message);
+    const rawMsg = err instanceof Error ? err.message : "Pipeline workflow failed.";
+    const cleanMsg = rawMsg.replace(/^FatalError:\s*/i, "");
+    await failStep(jobId, cleanMsg);
     throw err;
   }
 }

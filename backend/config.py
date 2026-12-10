@@ -131,6 +131,7 @@ YOUTUBE_SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
 ]
+YOUTUBE_COOKIES = os.getenv("YOUTUBE_COOKIES", "").strip()
 
 # Shared internal secret between Next.js Workflow steps and FastAPI step endpoints
 _raw_secret = (

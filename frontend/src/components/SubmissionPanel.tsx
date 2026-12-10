@@ -230,6 +230,20 @@ export function SubmissionPanel({
                 className="w-full rounded-xl border border-zinc-800 bg-[#08090d] py-3 pl-10 pr-4 text-sm text-zinc-100 placeholder-zinc-500 transition focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25"
               />
             </div>
+            <p className="mt-1.5 text-[11px] text-zinc-500">
+              Note: YouTube blocks some anonymous cloud IP requests. If a link shows a bot check, switch to{" "}
+              <button
+                type="button"
+                onClick={() => {
+                  setSourceMode("file");
+                  setLocalError(null);
+                }}
+                className="font-medium text-indigo-400 underline hover:text-indigo-300"
+              >
+                Upload File
+              </button>{" "}
+              (direct MP4 works every time).
+            </p>
           </div>
         ) : (
           <div>
