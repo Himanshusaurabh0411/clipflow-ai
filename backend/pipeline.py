@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import subprocess
+import tempfile
 import threading
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,6 +22,7 @@ from blob_storage import (
 from config import (
     CLIPS_DIR, GEMINI_API_KEYS, GEMINI_MODEL, MAX_CLIP_SECONDS, MAX_RENDER_WORKERS,
     MIN_CLIP_SECONDS, ON_VERCEL, RAW_DIR, SUBS_DIR, TRANSCRIPTS_DIR, WHISPER_MODEL,
+    resolve_clip_path,
 )
 from database import SessionLocal
 from models import Clip, Job
@@ -60,6 +62,11 @@ class ClipPlan(BaseModel):
     description: str
     hashtags: list[str]
     pinned_comment: str = ""
+    ig_caption: str = ""
+    ig_hashtags: list[str] = []
+    cover_text: str = ""
+    cover_offset_sec: float = 1.5
+    music_vibe: str = ""
 
 
 class ClipPlanList(BaseModel):
@@ -73,6 +80,10 @@ class ClipRewriteResult(BaseModel):
     description: str
     hashtags: list[str]
     pinned_comment: str = ""
+    ig_caption: str = ""
+    ig_hashtags: list[str] = []
+    cover_text: str = ""
+    music_vibe: str = ""
 
 
 # --------------------------------------------------------------------------- helpers
@@ -82,7 +93,7 @@ def _set_job(job_id: int, **fields) -> None:
         db.commit()
 
 
-def _normalize_tags(tags: list[str]) -> list[str]:
+def _normalize_tags(tags: list[str], limit: int = 8) -> list[str]:
     out: list[str] = []
     for t in tags:
         t = "".join(t.split())
@@ -91,7 +102,7 @@ def _normalize_tags(tags: list[str]) -> list[str]:
         t = t if t.startswith("#") else f"#{t}"
         if t.lower() not in [x.lower() for x in out]:
             out.append(t)
-    return out[:8]
+    return out[:limit]
 
 
 def get_job_cache_key(job: Job) -> str:
@@ -358,23 +369,28 @@ def analyze_with_gemini(
         if custom_prompt and custom_prompt.strip()
         else ""
     )
-    prompt = f"""You are an expert short-form video editor who creates high-retention viral YouTube Shorts.
+    prompt = f"""You are an expert short-form video strategist who packages high-retention viral YouTube Shorts & Instagram Reels.
 Below is a timestamped transcript. Each line starts with [seconds] where that line begins.
 
-Select the {n + 2} best NON-OVERLAPPING moments to cut into Shorts.
+Select the {n + 2} best NON-OVERLAPPING moments to cut into vertical 9:16 clips ready to publish to YouTube Shorts and Instagram Reels.
 Rules:
 - Each clip must be between {min_dur:.0f} and {max_dur:.0f} seconds long.
 - It must open with a strong pattern-interrupt hook in the first 3 seconds and finish a complete thought, payoff, or loopable ending.
 - start_time and end_time are seconds in the original video and must align with transcript timestamps.
 - virality_score, hook_score, pacing_score, curiosity_score, share_score are integers from 1 to 100.
 - hook_reason: one concise sentence on why the opening grabs retention.
-- improvement_tip: one specific, actionable tip (max 150 chars) to make this clip perform even better (e.g. trim offset, hook framing, or CTA).
+- improvement_tip: one specific, actionable tip (max 150 chars) to make this clip perform even better.
 - hook_banner: 3 to 6 punchy words (max 42 characters, ALL CAPS) to flash on screen for the first 3 seconds (e.g. "THE MISTAKE 90% MAKE").
-- title: max 60 characters, curiosity-driven, honest (no false claims).
-- alt_titles: 2 distinct alternative title options (each max 60 characters) for A/B testing.
-- description: 2-3 sentence SEO-friendly description with natural keywords.
-- hashtags: 6 to 8 relevant hashtags, each starting with '#', no spaces inside a tag.
-- pinned_comment: one short, engaging question or CTA (max 200 chars) to pin in the YouTube comments to spark replies.{focus_block}
+- title: YouTube Shorts title, max 60 characters, curiosity-driven, honest.
+- alt_titles: 2 distinct alternative YouTube title options (each max 60 characters) for A/B testing.
+- description: 2-3 sentence YouTube SEO description with natural keywords.
+- hashtags: 6 to 8 relevant YouTube hashtags, each starting with '#', no spaces inside a tag.
+- pinned_comment: one short, engaging question or CTA (max 200 chars) to pin in comments.
+- ig_caption: Instagram Reels ready caption (hook line + blank line + 1-2 punchy sentences + CTA, max 420 chars, do NOT put hashtags inside ig_caption).
+- ig_hashtags: 8 to 12 targeted Instagram Reels hashtags mixing broad discovery and niche tags.
+- cover_text: 2 to 5 bold words (ALL CAPS, max 36 chars) for the Reel/Short cover frame.
+- cover_offset_sec: best offset in seconds (e.g. 1.5 to 6.0) inside the clip for an expressive cover frame.
+- music_vibe: brief background music style + mix note (max 70 chars, e.g. "Dark Minimal Synth · keep at 10% under speech").{focus_block}
 
 TRANSCRIPT:
 {_transcript_for_llm(words)}
@@ -418,6 +434,8 @@ def select_clips(
             continue
         alt_titles = [t.strip()[:60] for t in (p.alt_titles or []) if t and t.strip()][:2]
         clamp = lambda val: max(1, min(100, int(val)))
+        clip_dur = max(1.0, end - start)
+        cov_off = round(min(max(0.4, float(p.cover_offset_sec or 1.5)), max(0.5, clip_dur - 0.5)), 2)
         chosen.append(
             ClipPlan(
                 start_time=start,
@@ -435,6 +453,11 @@ def select_clips(
                 description=p.description.strip(),
                 hashtags=_normalize_tags(p.hashtags),
                 pinned_comment=(p.pinned_comment or "").strip()[:280],
+                ig_caption=(p.ig_caption or "").strip()[:600],
+                ig_hashtags=_normalize_tags(p.ig_hashtags or [], limit=12),
+                cover_text=re.sub(r"\s+", " ", (p.cover_text or "").strip())[:40].upper(),
+                cover_offset_sec=cov_off,
+                music_vibe=(p.music_vibe or "").strip()[:80],
             )
         )
         if len(chosen) == n:
@@ -784,7 +807,7 @@ def rewrite_clip_with_ai(clip_id: int, tone: str, instruction: str | None = None
         if instruction and instruction.strip()
         else ""
     )
-    prompt = f"""You are a YouTube Shorts strategist rewriting packaging for a single clip.
+    prompt = f"""You are a cross-platform YouTube Shorts & Instagram Reels strategist rewriting packaging for a single clip.
 Style tone: {tone.upper()} — {tone_guide}{custom_note}
 
 Source video title: {video_title}
@@ -794,13 +817,17 @@ Current description: {cur_desc}
 Spoken clip transcript:
 {transcript_excerpt or "(Transcript unavailable; refine based on existing metadata.)"}
 
-Return improved Shorts packaging:
+Return ready-to-upload Shorts & Reels packaging:
 - hook_banner: 3 to 6 punchy words (max 42 chars, ALL CAPS) for the on-screen 3s hook.
-- title: max 60 chars, honest, high-CTR.
-- alt_titles: 2 distinct alternative titles (each max 60 chars) for A/B testing.
-- description: 2-3 sentence SEO-friendly Shorts description.
-- hashtags: 6 to 8 relevant hashtags starting with '#', no spaces inside tags.
+- title: YouTube title, max 60 chars, honest, high-CTR.
+- alt_titles: 2 distinct alternative YouTube titles (each max 60 chars) for A/B testing.
+- description: 2-3 sentence SEO-friendly YouTube Shorts description.
+- hashtags: 6 to 8 YouTube hashtags starting with '#', no spaces inside tags.
 - pinned_comment: one conversational question or CTA (max 200 chars) to pin in comments.
+- ig_caption: Instagram Reels ready caption (hook line + blank line + punchy takeaway + CTA, max 420 chars, exclude hashtags).
+- ig_hashtags: 8 to 12 Instagram Reels discovery + niche hashtags starting with '#'.
+- cover_text: 2 to 5 bold cover frame words (ALL CAPS, max 36 chars).
+- music_vibe: brief background music vibe + mix note (max 70 chars).
 """
     rewritten = _generate_structured(prompt, ClipRewriteResult, temperature=0.65)
     alt_titles = [t.strip()[:60] for t in (rewritten.alt_titles or []) if t and t.strip()][:2]
@@ -818,9 +845,65 @@ Return improved Shorts packaging:
         if clean_tags:
             db_clip.hashtags = clean_tags
         db_clip.pinned_comment = (rewritten.pinned_comment or "").strip()[:280]
+        insights = dict(db_clip.ai_insights or {})
+        if rewritten.ig_caption.strip():
+            insights["ig_caption"] = rewritten.ig_caption.strip()[:600]
+        ig_tags = _normalize_tags(rewritten.ig_hashtags or [], limit=12)
+        if ig_tags:
+            insights["ig_hashtags"] = ig_tags
+        if rewritten.cover_text.strip():
+            insights["cover_text"] = re.sub(r"\s+", " ", rewritten.cover_text.strip())[:40].upper()
+        if rewritten.music_vibe.strip():
+            insights["music_vibe"] = rewritten.music_vibe.strip()[:80]
+        db_clip.ai_insights = insights
         db.commit()
         db.refresh(db_clip)
         return db_clip
+
+
+def extract_clip_cover_jpeg(clip_id: int, offset_sec: float | None = None) -> tuple[bytes, str]:
+    """Extract a high-res 9:16 JPEG cover frame from a rendered clip."""
+    with SessionLocal() as db:
+        clip = db.get(Clip, clip_id)
+        if clip is None:
+            raise ValueError("Clip not found")
+        if not clip.output_path:
+            raise FileNotFoundError("Clip has no rendered video file yet.")
+        output_path = clip.output_path
+        dur = max(1.0, float(clip.end_time - clip.start_time))
+        default_off = float((clip.ai_insights or {}).get("cover_offset_sec") or 1.5)
+
+    offset = float(offset_sec) if offset_sec is not None else default_off
+    offset = round(min(max(0.2, offset), max(0.2, dur - 0.3)), 2)
+
+    temp_file: Path | None = None
+    try:
+        if output_path.startswith(("http://", "https://")):
+            fd, tmp_name = tempfile.mkstemp(suffix=".mp4")
+            os.close(fd)
+            temp_file = Path(tmp_name)
+            src_path = download_to_file(output_path, temp_file)
+        else:
+            local = resolve_clip_path(output_path)
+            if local is None or not local.exists():
+                raise FileNotFoundError("Rendered clip file could not be found.")
+            src_path = local
+
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-ss", f"{offset:.2f}", "-i", str(src_path),
+                "-frames:v", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=25,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            stderr = proc.stderr.decode(errors="ignore")[-400:]
+            raise RuntimeError(f"Cover frame extraction failed: {stderr}")
+        return proc.stdout, f"clip_{clip_id}_cover.jpg"
+    finally:
+        if temp_file is not None:
+            temp_file.unlink(missing_ok=True)
 
 
 def rerender_single_clip(clip_id: int) -> Clip:
@@ -1004,6 +1087,11 @@ def step_analyze(job_id: int) -> dict:
                     "curiosity_score": p.curiosity_score,
                     "share_score": p.share_score,
                     "improvement_tip": p.improvement_tip,
+                    "ig_caption": p.ig_caption,
+                    "ig_hashtags": p.ig_hashtags,
+                    "cover_text": p.cover_text,
+                    "cover_offset_sec": p.cover_offset_sec,
+                    "music_vibe": p.music_vibe,
                 },
                 caption_style=caption_style,
                 framing_mode=mode,

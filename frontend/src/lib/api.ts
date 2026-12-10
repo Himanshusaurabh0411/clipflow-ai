@@ -82,6 +82,14 @@ export function getMediaUrl(videoUrl: string | null): string | null {
   return `${getApiBase()}${videoUrl.startsWith("/") ? "" : "/"}${videoUrl}`;
 }
 
+export function getClipCoverUrl(clipId: number, offsetSec?: number): string {
+  const qs =
+    typeof offsetSec === "number" && Number.isFinite(offsetSec)
+      ? `?offset=${encodeURIComponent(offsetSec.toFixed(2))}`
+      : "";
+  return `${getApiBase()}/api/clips/${clipId}/cover.jpg${qs}`;
+}
+
 export function getYouTubeLoginUrl(): string {
   return `${getApiBase()}/api/auth/youtube/login`;
 }

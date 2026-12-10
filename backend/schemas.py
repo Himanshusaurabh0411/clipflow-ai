@@ -119,6 +119,7 @@ class ClipUpdate(BaseModel):
     hashtags: list[str] | None = None
     hook_banner: str | None = Field(default=None, max_length=80)
     pinned_comment: str | None = Field(default=None, max_length=500)
+    ai_insights: dict | None = None
     scheduled_publish_at: datetime | None = None
 
     @field_validator("hashtags")

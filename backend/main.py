@@ -9,7 +9,7 @@ from fastapi import (
     BackgroundTasks, Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
@@ -22,9 +22,9 @@ from config import (
 from database import SessionLocal, get_db, init_db
 from models import Clip, Job
 from pipeline import (
-    get_clip_transcript_lines, get_job_cache_key, mark_job_failed, rerender_single_clip,
-    rewrite_clip_with_ai, run_pipeline, step_analyze, step_download, step_finalize,
-    step_render_clip, step_transcribe,
+    extract_clip_cover_jpeg, get_clip_transcript_lines, get_job_cache_key, mark_job_failed,
+    rerender_single_clip, rewrite_clip_with_ai, run_pipeline, step_analyze, step_download,
+    step_finalize, step_render_clip, step_transcribe,
 )
 from schemas import (
     AiRewriteRequest, BatchScheduleRequest, BlobJobCreate, ClipOut, ClipRerenderRequest,
@@ -290,6 +290,26 @@ def update_clip(clip_id: int, body: ClipUpdate, db: Session = Depends(get_db)):
     for field in ("title", "description", "hashtags", "hook_banner", "pinned_comment"):
         if field in data and data[field] is not None:
             setattr(clip, field, data[field])
+    if "ai_insights" in data and isinstance(data["ai_insights"], dict):
+        merged = dict(clip.ai_insights or {})
+        patch_ai = data["ai_insights"]
+        if isinstance(patch_ai.get("ig_caption"), str):
+            merged["ig_caption"] = patch_ai["ig_caption"].strip()[:600]
+        if isinstance(patch_ai.get("ig_hashtags"), list):
+            tags: list[str] = []
+            for raw_tag in patch_ai["ig_hashtags"]:
+                clean = "".join(str(raw_tag).split())
+                if not clean:
+                    continue
+                clean = clean if clean.startswith("#") else f"#{clean}"
+                if clean.lower() not in [t.lower() for t in tags]:
+                    tags.append(clean)
+            merged["ig_hashtags"] = tags[:12]
+        if isinstance(patch_ai.get("cover_text"), str):
+            merged["cover_text"] = " ".join(patch_ai["cover_text"].split())[:40].upper()
+        if isinstance(patch_ai.get("music_vibe"), str):
+            merged["music_vibe"] = patch_ai["music_vibe"].strip()[:80]
+        clip.ai_insights = merged
     db.commit()
     db.refresh(clip)
     return ClipOut.model_validate(clip)
@@ -314,6 +334,26 @@ def get_clip_transcript(clip_id: int):
         return get_clip_transcript_lines(clip_id)
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/clips/{clip_id}/cover.jpg")
+def download_clip_cover(
+    clip_id: int,
+    offset: float | None = Query(default=None, ge=0.0, le=60.0),
+):
+    try:
+        jpeg_bytes, filename = extract_clip_cover_jpeg(clip_id, offset_sec=offset)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(500, f"Cover frame extraction failed: {exc}") from exc
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.post("/api/clips/{clip_id}/rerender", response_model=ClipOut)

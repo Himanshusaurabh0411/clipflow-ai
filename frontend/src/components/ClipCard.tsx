@@ -15,14 +15,18 @@ import {
   FileText,
   Flame,
   Hash,
+  Image as ImageIcon,
+  Instagram,
   Loader2,
   MessageSquareQuote,
+  Music2,
   RefreshCw,
   Save,
   Scissors,
   Send,
   Sparkles,
   Wand2,
+  Youtube,
   Zap,
 } from "lucide-react";
 import {
@@ -30,6 +34,7 @@ import {
   fetchClipTranscript,
   formatIstSlot,
   formatSeconds,
+  getClipCoverUrl,
   getMediaUrl,
   isoToLocalInput,
   localInputToIso,
@@ -83,6 +88,18 @@ export function ClipCard({
   const [description, setDescription] = useState(clip.description);
   const [hashtagsRaw, setHashtagsRaw] = useState(clip.hashtags.join(" "));
   const [pinnedComment, setPinnedComment] = useState(clip.pinned_comment || "");
+  const [platformTab, setPlatformTab] = useState<"youtube" | "instagram">(
+    "youtube"
+  );
+  const [igCaption, setIgCaption] = useState(
+    clip.ai_insights?.ig_caption || clip.description || ""
+  );
+  const [igTagsRaw, setIgTagsRaw] = useState(
+    (clip.ai_insights?.ig_hashtags || clip.hashtags || []).join(" ")
+  );
+  const [coverText, setCoverText] = useState(
+    clip.ai_insights?.cover_text || clip.hook_banner || ""
+  );
   const [scheduledLocal, setScheduledLocal] = useState(
     isoToLocalInput(clip.scheduled_publish_at)
   );
@@ -112,13 +129,16 @@ export function ClipCard({
   const [showTranscript, setShowTranscript] = useState(false);
   const [transcript, setTranscript] = useState<ClipTranscriptOut | null>(null);
   const [loadingTranscript, setLoadingTranscript] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<"comment" | "script" | null>(null);
+  const [copiedKey, setCopiedKey] = useState<
+    "comment" | "script" | "yt_pack" | "ig_pack" | null
+  >(null);
 
   const [saving, setSaving] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
   const [rerendering, setRerendering] = useState(false);
   const [scheduling, setScheduling] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [downloadingCover, setDownloadingCover] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const isLocked =
@@ -129,11 +149,23 @@ export function ClipCard({
   const draftDuration = Math.max(0, trimEnd - trimStart);
 
   const parsedTags = parseHashtagInput(hashtagsRaw);
+  const parsedIgTags = parseHashtagInput(igTagsRaw);
+  const baselineIgCaption =
+    clip.ai_insights?.ig_caption || clip.description || "";
+  const baselineIgTags = (
+    clip.ai_insights?.ig_hashtags || clip.hashtags || []
+  ).join(" ");
+  const baselineCoverText =
+    clip.ai_insights?.cover_text || clip.hook_banner || "";
+
   const isDirty =
     title !== clip.title ||
     description !== clip.description ||
     parsedTags.join(" ") !== clip.hashtags.join(" ") ||
     pinnedComment !== (clip.pinned_comment || "") ||
+    igCaption !== baselineIgCaption ||
+    parsedIgTags.join(" ") !== baselineIgTags ||
+    coverText !== baselineCoverText ||
     scheduledLocal !== isoToLocalInput(clip.scheduled_publish_at);
 
   const isStudioDirty =
@@ -160,6 +192,11 @@ export function ClipCard({
       setDescription(clip.description);
       setHashtagsRaw(clip.hashtags.join(" "));
       setPinnedComment(clip.pinned_comment || "");
+      setIgCaption(clip.ai_insights?.ig_caption || clip.description || "");
+      setIgTagsRaw(
+        (clip.ai_insights?.ig_hashtags || clip.hashtags || []).join(" ")
+      );
+      setCoverText(clip.ai_insights?.cover_text || clip.hook_banner || "");
       setScheduledLocal(isoToLocalInput(clip.scheduled_publish_at));
     }
 
@@ -182,6 +219,7 @@ export function ClipCard({
     clip.description,
     clip.hashtags,
     clip.pinned_comment,
+    clip.ai_insights,
     clip.scheduled_publish_at,
     clip.start_time,
     clip.end_time,
@@ -212,6 +250,11 @@ export function ClipCard({
         description,
         hashtags: parsedTags,
         pinned_comment: pinnedComment.trim(),
+        ai_insights: {
+          ig_caption: igCaption.trim(),
+          ig_hashtags: parsedIgTags.slice(0, 12),
+          cover_text: coverText.trim().slice(0, 40).toUpperCase(),
+        },
         scheduled_publish_at: localInputToIso(scheduledLocal),
       });
       isDirtyRef.current = false;
@@ -276,6 +319,11 @@ export function ClipCard({
       setDescription(updated.description);
       setHashtagsRaw(updated.hashtags.join(" "));
       setPinnedComment(updated.pinned_comment || "");
+      setIgCaption(updated.ai_insights?.ig_caption || updated.description || "");
+      setIgTagsRaw(
+        (updated.ai_insights?.ig_hashtags || updated.hashtags || []).join(" ")
+      );
+      setCoverText(updated.ai_insights?.cover_text || updated.hook_banner || "");
       setHookBanner(updated.hook_banner || "");
       isDirtyRef.current = false;
       onClipUpdated(updated);
@@ -307,7 +355,10 @@ export function ClipCard({
     }
   };
 
-  const copyText = async (value: string, key: "comment" | "script") => {
+  const copyText = async (
+    value: string,
+    key: "comment" | "script" | "yt_pack" | "ig_pack"
+  ) => {
     if (!value) return;
     try {
       await navigator.clipboard.writeText(value);
@@ -315,6 +366,63 @@ export function ClipCard({
       setTimeout(() => setCopiedKey(null), 1600);
     } catch {
       // Clipboard unavailable in insecure context
+    }
+  };
+
+  const buildYoutubeUploadPack = () =>
+    [
+      title.trim(),
+      "",
+      description.trim(),
+      parsedTags.join(" "),
+      pinnedComment.trim() ? `\nPinned Comment:\n${pinnedComment.trim()}` : "",
+    ]
+      .filter((line, idx, arr) => line !== "" || (idx > 0 && arr[idx - 1] !== ""))
+      .join("\n")
+      .trim();
+
+  const buildInstagramUploadPack = () =>
+    [
+      igCaption.trim(),
+      "",
+      parsedIgTags.slice(0, 12).join(" "),
+      coverText.trim() ? `\nReel Cover Text: ${coverText.trim()}` : "",
+    ]
+      .filter((line, idx, arr) => line !== "" || (idx > 0 && arr[idx - 1] !== ""))
+      .join("\n")
+      .trim();
+
+  const handleDownloadCover = async () => {
+    if (!mediaSrc) return;
+    setError(null);
+    setDownloadingCover(true);
+    try {
+      const coverUrl = getClipCoverUrl(
+        clip.id,
+        clip.ai_insights?.cover_offset_sec
+      );
+      const res = await fetch(coverUrl);
+      if (!res.ok) throw new Error(`Cover download failed (${res.status})`);
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const safeName = (title || `clip-${clip.id}`)
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = `${safeName || `clip-${clip.id}`}-cover.jpg`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to download cover JPG."
+      );
+    } finally {
+      setDownloadingCover(false);
     }
   };
 
@@ -416,7 +524,7 @@ export function ClipCard({
               {/* Bottom channel & title safe-zone */}
               <div className="absolute inset-x-0 bottom-[10%] h-[16%] border-t border-dashed border-rose-400/70 bg-rose-500/15 px-3 py-2">
                 <span className="rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-rose-200">
-                  YT Shorts Title / UI Zone
+                  YT Shorts / IG Reels Safe Zone
                 </span>
               </div>
             </div>
@@ -883,140 +991,317 @@ export function ClipCard({
           </div>
         )}
 
-        {/* Title + A/B Title Suggestions */}
-        <div>
-          <div className="mb-1 flex items-center justify-between">
-            <label
-              htmlFor={`title-${clip.id}`}
-              className="text-[11px] font-medium text-zinc-400"
-            >
-              Short Title
-            </label>
+        {/* Ready-to-Upload Cross-Platform Spec Bar */}
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+          <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-300">
+            9:16 · 1080×1920
+          </span>
+          <span
+            className={`rounded-md border px-2 py-0.5 font-medium ${
+              durationSec <= 60
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+            }`}
+          >
+            YT {durationSec <= 60 ? "✓" : ">60s"} · IG ✓
+          </span>
+          {clip.ai_insights?.music_vibe && (
             <span
-              className={`text-[10px] ${
-                title.length >= 55 ? "text-amber-400" : "text-zinc-500"
+              title="Suggested background music vibe"
+              className="inline-flex max-w-full items-center gap-1 truncate rounded-md border border-zinc-800 bg-zinc-900/90 px-2 py-0.5 text-zinc-300"
+            >
+              <Music2 className="h-3 w-3 shrink-0 text-fuchsia-400" />
+              <span className="truncate">{clip.ai_insights.music_vibe}</span>
+            </span>
+          )}
+        </div>
+
+        {/* Platform Packaging Switcher (YouTube Shorts vs Instagram Reels) */}
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-[#08090d] p-1">
+          <div className="flex flex-1 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setPlatformTab("youtube")}
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                platformTab === "youtube"
+                  ? "bg-red-500/20 text-red-200 border border-red-500/40"
+                  : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              {title.length}/60
-            </span>
-          </div>
-          <input
-            id={`title-${clip.id}`}
-            type="text"
-            maxLength={60}
-            disabled={isLocked}
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            className="w-full rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs font-medium text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-          />
-          {!isLocked && clip.alt_titles && clip.alt_titles.length > 0 && (
-            <div className="mt-1.5 flex flex-wrap gap-1">
-              {clip.alt_titles.map((alt) => (
-                <button
-                  key={alt}
-                  type="button"
-                  onClick={() => setTitle(alt.slice(0, 60))}
-                  title="Use this A/B title suggestion"
-                  className="max-w-full truncate rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-400 transition hover:border-indigo-500/40 hover:text-indigo-200"
-                >
-                  A/B: {alt}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Description */}
-        <div>
-          <label
-            htmlFor={`desc-${clip.id}`}
-            className="mb-1 block text-[11px] font-medium text-zinc-400"
-          >
-            Description
-          </label>
-          <textarea
-            id={`desc-${clip.id}`}
-            rows={3}
-            disabled={isLocked}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            className="w-full resize-none rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs leading-relaxed text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-          />
-        </div>
-
-        {/* Hashtags */}
-        <div>
-          <label
-            htmlFor={`tags-${clip.id}`}
-            className="mb-1 flex items-center gap-1 text-[11px] font-medium text-zinc-400"
-          >
-            <Hash className="h-3 w-3" />
-            <span>Hashtags</span>
-          </label>
-          <input
-            id={`tags-${clip.id}`}
-            type="text"
-            disabled={isLocked}
-            value={hashtagsRaw}
-            onChange={(e) => setHashtagsRaw(e.target.value)}
-            placeholder="#shorts #viral #podcast"
-            className="w-full rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-          />
-          {parsedTags.length > 0 && (
-            <div className="mt-1.5 flex flex-wrap gap-1">
-              {parsedTags.slice(0, 8).map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-md bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300"
-                >
-                  {tag}
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* AI Pinned Comment */}
-        <div>
-          <div className="mb-1 flex items-center justify-between gap-2">
-            <label
-              htmlFor={`comment-${clip.id}`}
-              className="flex items-center gap-1 text-[11px] font-medium text-zinc-400"
+              <Youtube className="h-3.5 w-3.5 text-red-400" />
+              <span>YT Shorts</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlatformTab("instagram")}
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                platformTab === "instagram"
+                  ? "bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-500/40"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
             >
-              <MessageSquareQuote className="h-3 w-3" />
-              <span>AI Pinned Comment CTA</span>
-            </label>
-            {pinnedComment.trim() && (
-              <button
-                type="button"
-                onClick={() => copyText(pinnedComment.trim(), "comment")}
-                className="inline-flex items-center gap-1 text-[10px] text-indigo-300 hover:text-indigo-200"
-              >
-                {copiedKey === "comment" ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-400" />
-                    <span>Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" />
-                    <span>Copy</span>
-                  </>
-                )}
-              </button>
-            )}
+              <Instagram className="h-3.5 w-3.5 text-fuchsia-400" />
+              <span>IG Reels</span>
+            </button>
           </div>
-          <input
-            id={`comment-${clip.id}`}
-            type="text"
-            maxLength={280}
-            disabled={isLocked}
-            value={pinnedComment}
-            onChange={(e) => setPinnedComment(e.target.value)}
-            placeholder="AI-suggested comment to spark replies..."
-            className="w-full rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-          />
+
+          <button
+            type="button"
+            onClick={() =>
+              copyText(
+                platformTab === "youtube"
+                  ? buildYoutubeUploadPack()
+                  : buildInstagramUploadPack(),
+                platformTab === "youtube" ? "yt_pack" : "ig_pack"
+              )
+            }
+            title="Copy ready-to-upload caption, tags & metadata"
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-[10px] font-semibold text-zinc-200 transition hover:border-indigo-500/50 hover:text-white"
+          >
+            {(platformTab === "youtube" && copiedKey === "yt_pack") ||
+            (platformTab === "instagram" && copiedKey === "ig_pack") ? (
+              <>
+                <Check className="h-3 w-3 text-emerald-400" />
+                <span>Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3 w-3" />
+                <span>
+                  Copy {platformTab === "youtube" ? "YT" : "IG"} Pack
+                </span>
+              </>
+            )}
+          </button>
         </div>
+
+        {platformTab === "youtube" ? (
+          <>
+            {/* Title + A/B Title Suggestions */}
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label
+                  htmlFor={`title-${clip.id}`}
+                  className="text-[11px] font-medium text-zinc-400"
+                >
+                  Short Title
+                </label>
+                <span
+                  className={`text-[10px] ${
+                    title.length >= 55 ? "text-amber-400" : "text-zinc-500"
+                  }`}
+                >
+                  {title.length}/60
+                </span>
+              </div>
+              <input
+                id={`title-${clip.id}`}
+                type="text"
+                maxLength={60}
+                disabled={isLocked}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                className="w-full rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs font-medium text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+              />
+              {!isLocked && clip.alt_titles && clip.alt_titles.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  {clip.alt_titles.map((alt) => (
+                    <button
+                      key={alt}
+                      type="button"
+                      onClick={() => setTitle(alt.slice(0, 60))}
+                      title="Use this A/B title suggestion"
+                      className="max-w-full truncate rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-400 transition hover:border-indigo-500/40 hover:text-indigo-200"
+                    >
+                      A/B: {alt}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Description */}
+            <div>
+              <label
+                htmlFor={`desc-${clip.id}`}
+                className="mb-1 block text-[11px] font-medium text-zinc-400"
+              >
+                YouTube Description
+              </label>
+              <textarea
+                id={`desc-${clip.id}`}
+                rows={3}
+                disabled={isLocked}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                className="w-full resize-none rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs leading-relaxed text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+              />
+            </div>
+
+            {/* Hashtags */}
+            <div>
+              <label
+                htmlFor={`tags-${clip.id}`}
+                className="mb-1 flex items-center gap-1 text-[11px] font-medium text-zinc-400"
+              >
+                <Hash className="h-3 w-3" />
+                <span>YouTube Hashtags</span>
+              </label>
+              <input
+                id={`tags-${clip.id}`}
+                type="text"
+                disabled={isLocked}
+                value={hashtagsRaw}
+                onChange={(e) => setHashtagsRaw(e.target.value)}
+                placeholder="#shorts #viral #podcast"
+                className="w-full rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+              />
+              {parsedTags.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  {parsedTags.slice(0, 8).map((tag) => (
+                    <span
+                      key={tag}
+                      className="rounded-md bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300"
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* AI Pinned Comment */}
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label
+                  htmlFor={`comment-${clip.id}`}
+                  className="flex items-center gap-1 text-[11px] font-medium text-zinc-400"
+                >
+                  <MessageSquareQuote className="h-3 w-3" />
+                  <span>AI Pinned Comment CTA</span>
+                </label>
+                {pinnedComment.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => copyText(pinnedComment.trim(), "comment")}
+                    className="inline-flex items-center gap-1 text-[10px] text-indigo-300 hover:text-indigo-200"
+                  >
+                    {copiedKey === "comment" ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+              <input
+                id={`comment-${clip.id}`}
+                type="text"
+                maxLength={280}
+                disabled={isLocked}
+                value={pinnedComment}
+                onChange={(e) => setPinnedComment(e.target.value)}
+                placeholder="AI-suggested comment to spark replies..."
+                className="w-full rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+              />
+            </div>
+          </>
+        ) : (
+          <>
+            {/* Instagram Reels Caption */}
+            <div>
+              <label
+                htmlFor={`ig-cap-${clip.id}`}
+                className="mb-1 block text-[11px] font-medium text-zinc-400"
+              >
+                Instagram Reels Caption (Hook + CTA)
+              </label>
+              <textarea
+                id={`ig-cap-${clip.id}`}
+                rows={4}
+                disabled={isLocked}
+                value={igCaption}
+                onChange={(e) => setIgCaption(e.target.value)}
+                placeholder="Hook line + takeaway + Save/Share CTA..."
+                className="w-full resize-none rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs leading-relaxed text-zinc-200 placeholder-zinc-500 focus:border-fuchsia-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+              />
+            </div>
+
+            {/* Instagram Hashtags */}
+            <div>
+              <label
+                htmlFor={`ig-tags-${clip.id}`}
+                className="mb-1 flex items-center gap-1 text-[11px] font-medium text-zinc-400"
+              >
+                <Hash className="h-3 w-3 text-fuchsia-400" />
+                <span>Reels Hashtags (up to 12)</span>
+              </label>
+              <input
+                id={`ig-tags-${clip.id}`}
+                type="text"
+                disabled={isLocked}
+                value={igTagsRaw}
+                onChange={(e) => setIgTagsRaw(e.target.value)}
+                placeholder="#reels #instagramreels #viral"
+                className="w-full rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 focus:border-fuchsia-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+              />
+              {parsedIgTags.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  {parsedIgTags.slice(0, 12).map((tag) => (
+                    <span
+                      key={tag}
+                      className="rounded-md bg-fuchsia-500/10 border border-fuchsia-500/20 px-1.5 py-0.5 text-[10px] text-fuchsia-200"
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Cover Thumbnail Text + Download Frame */}
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label
+                  htmlFor={`cover-${clip.id}`}
+                  className="flex items-center gap-1 text-[11px] font-medium text-zinc-400"
+                >
+                  <ImageIcon className="h-3 w-3 text-fuchsia-400" />
+                  <span>Reel Cover Headline</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={handleDownloadCover}
+                  disabled={!mediaSrc || downloadingCover}
+                  className="inline-flex items-center gap-1 text-[10px] font-semibold text-fuchsia-300 hover:text-fuchsia-200 disabled:opacity-50"
+                >
+                  {downloadingCover ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Download className="h-3 w-3" />
+                  )}
+                  <span>Download 9:16 Cover JPG</span>
+                </button>
+              </div>
+              <input
+                id={`cover-${clip.id}`}
+                type="text"
+                maxLength={40}
+                disabled={isLocked}
+                value={coverText}
+                onChange={(e) => setCoverText(e.target.value)}
+                placeholder="WHY 90% FAIL THIS"
+                className="w-full rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs uppercase text-zinc-200 placeholder-zinc-500 focus:border-fuchsia-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+              />
+            </div>
+          </>
+        )}
 
         {/* Scheduled Publish Time */}
         <div>
@@ -1057,7 +1342,7 @@ export function ClipCard({
             type="button"
             onClick={handleDownload}
             disabled={!mediaSrc || downloading}
-            title="Download 9:16 MP4 for manual YouTube upload"
+            title="Download 9:16 MP4 for YouTube Shorts or Instagram Reels"
             className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800/80 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
           >
             {downloading ? (
@@ -1066,6 +1351,21 @@ export function ClipCard({
               <Download className="h-3.5 w-3.5" />
             )}
             <span>MP4</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDownloadCover}
+            disabled={!mediaSrc || downloadingCover}
+            title="Download 9:16 JPG cover thumbnail for Instagram Reels or Shorts"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800/80 px-2.5 py-2 text-xs font-medium text-zinc-200 transition hover:border-fuchsia-500/40 hover:bg-fuchsia-500/10 hover:text-fuchsia-200 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {downloadingCover ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <ImageIcon className="h-3.5 w-3.5 text-fuchsia-400" />
+            )}
+            <span>Cover</span>
           </button>
 
           {!isLocked && (

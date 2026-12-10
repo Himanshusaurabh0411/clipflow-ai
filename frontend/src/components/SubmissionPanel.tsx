@@ -51,6 +51,29 @@ const DURATION_PRESETS: Record<
   story: { label: "30–58s Story", min: 30, max: 58 },
 };
 
+const AI_ANGLE_PRESETS: { label: string; prompt: string }[] = [
+  {
+    label: "Podcast Hook",
+    prompt: "Find sharp, counter-intuitive quotes, bold claims, and emotional banter.",
+  },
+  {
+    label: "Viral Facts",
+    prompt: "Pick surprising stats, myth-busting reveals, and fast high-curiosity insights.",
+  },
+  {
+    label: "How-To / Value",
+    prompt: "Extract step-by-step actionable workflows, checklists, and crystal-clear takeaways.",
+  },
+  {
+    label: "Founder Story",
+    prompt: "Focus on high-stakes turning points, mistakes made, and concrete business lessons.",
+  },
+  {
+    label: "Hot Take",
+    prompt: "Prioritize debate-worthy opinions and contrarian advice that spark comments.",
+  },
+];
+
 export function SubmissionPanel({
   autoSchedule,
   onSubmitJob,
@@ -140,11 +163,11 @@ export function SubmissionPanel({
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-white">
-            Create Viral Shorts
+            Create Viral Shorts &amp; Reels
           </h2>
           <p className="text-xs text-zinc-400">
-            Paste a YouTube link or upload a local video. Cached transcripts,
-            hardware acceleration, and creator captions run automatically.
+            Ready-to-upload 9:16 1080×1920 clips with AI titles, IG Reels captions,
+            cover frames, hashtags &amp; burned-in captions.
           </p>
         </div>
 
@@ -409,22 +432,43 @@ export function SubmissionPanel({
           </div>
 
           {showAdvanced && (
-            <div className="mt-3 border-t border-zinc-800/80 pt-3">
-              <label
-                htmlFor="custom-prompt"
-                className="mb-1 block text-[11px] font-medium text-zinc-400"
-              >
-                Custom AI Focus Instructions (optional)
-              </label>
-              <input
-                id="custom-prompt"
-                type="text"
-                maxLength={400}
-                value={customPrompt}
-                onChange={(e) => setCustomPrompt(e.target.value)}
-                placeholder="e.g., Focus on actionable AI workflows, contrarian opinions, or skip intro banter"
-                className="w-full rounded-lg border border-zinc-800 bg-[#0d0f17] px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
-              />
+            <div className="mt-3 space-y-2 border-t border-zinc-800/80 pt-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                  AI Quick Presets:
+                </span>
+                {AI_ANGLE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => setCustomPrompt(preset.prompt)}
+                    className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
+                      customPrompt.trim() === preset.prompt
+                        ? "border-fuchsia-500/50 bg-fuchsia-500/15 text-fuchsia-200"
+                        : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <div>
+                <label
+                  htmlFor="custom-prompt"
+                  className="mb-1 block text-[11px] font-medium text-zinc-400"
+                >
+                  Custom AI Focus Instructions (optional)
+                </label>
+                <input
+                  id="custom-prompt"
+                  type="text"
+                  maxLength={400}
+                  value={customPrompt}
+                  onChange={(e) => setCustomPrompt(e.target.value)}
+                  placeholder="e.g., Focus on actionable AI workflows, contrarian opinions, or skip intro banter"
+                  className="w-full rounded-lg border border-zinc-800 bg-[#0d0f17] px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
             </div>
           )}
         </div>

@@ -27,6 +27,11 @@ export interface AiInsights {
   curiosity_score?: number;
   share_score?: number;
   improvement_tip?: string;
+  ig_caption?: string;
+  ig_hashtags?: string[];
+  cover_text?: string;
+  cover_offset_sec?: number;
+  music_vibe?: string;
 }
 
 export interface Clip {
@@ -110,6 +115,7 @@ export interface ClipUpdatePayload {
   hashtags?: string[];
   hook_banner?: string;
   pinned_comment?: string;
+  ai_insights?: Partial<AiInsights>;
   scheduled_publish_at?: string | null;
 }
 
