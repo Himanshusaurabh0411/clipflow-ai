@@ -8,20 +8,26 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Download,
   ExternalLink,
   Eye,
+  FileText,
   Flame,
   Hash,
   Loader2,
+  MessageSquareQuote,
   RefreshCw,
   Save,
   Scissors,
   Send,
   Sparkles,
+  Wand2,
   Zap,
 } from "lucide-react";
 import {
+  aiRewriteClip,
+  fetchClipTranscript,
   formatIstSlot,
   formatSeconds,
   getMediaUrl,
@@ -32,7 +38,13 @@ import {
   scheduleClip,
   updateClip,
 } from "@/lib/api";
-import type { CaptionStyle, Clip, FramingMode } from "@/lib/types";
+import type {
+  AiRewriteTone,
+  CaptionStyle,
+  Clip,
+  ClipTranscriptOut,
+  FramingMode,
+} from "@/lib/types";
 
 interface ClipCardProps {
   clip: Clip;
@@ -50,6 +62,15 @@ const CAPTION_CHOICES: { value: CaptionStyle; label: string }[] = [
   { value: "none", label: "No Captions" },
 ];
 
+const AI_REWRITE_TONES: { value: AiRewriteTone; label: string }[] = [
+  { value: "curiosity", label: "Curiosity" },
+  { value: "bold", label: "Bold Hook" },
+  { value: "story", label: "Story" },
+  { value: "educational", label: "Educational" },
+  { value: "controversial", label: "Debate" },
+  { value: "custom", label: "Custom" },
+];
+
 export function ClipCard({
   clip,
   youtubeConnected,
@@ -61,6 +82,7 @@ export function ClipCard({
   const [title, setTitle] = useState(clip.title);
   const [description, setDescription] = useState(clip.description);
   const [hashtagsRaw, setHashtagsRaw] = useState(clip.hashtags.join(" "));
+  const [pinnedComment, setPinnedComment] = useState(clip.pinned_comment || "");
   const [scheduledLocal, setScheduledLocal] = useState(
     isoToLocalInput(clip.scheduled_publish_at)
   );
@@ -81,6 +103,17 @@ export function ClipCard({
   );
   const [hookBanner, setHookBanner] = useState<string>(clip.hook_banner || "");
 
+  // AI tools state
+  const [showInsights, setShowInsights] = useState(false);
+  const [showAiRewrite, setShowAiRewrite] = useState(false);
+  const [rewriteTone, setRewriteTone] = useState<AiRewriteTone>("curiosity");
+  const [rewriteInstruction, setRewriteInstruction] = useState("");
+  const [rewriting, setRewriting] = useState(false);
+  const [showTranscript, setShowTranscript] = useState(false);
+  const [transcript, setTranscript] = useState<ClipTranscriptOut | null>(null);
+  const [loadingTranscript, setLoadingTranscript] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<"comment" | "script" | null>(null);
+
   const [saving, setSaving] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
   const [rerendering, setRerendering] = useState(false);
@@ -100,6 +133,7 @@ export function ClipCard({
     title !== clip.title ||
     description !== clip.description ||
     parsedTags.join(" ") !== clip.hashtags.join(" ") ||
+    pinnedComment !== (clip.pinned_comment || "") ||
     scheduledLocal !== isoToLocalInput(clip.scheduled_publish_at);
 
   const isStudioDirty =
@@ -125,7 +159,13 @@ export function ClipCard({
       setTitle(clip.title);
       setDescription(clip.description);
       setHashtagsRaw(clip.hashtags.join(" "));
+      setPinnedComment(clip.pinned_comment || "");
       setScheduledLocal(isoToLocalInput(clip.scheduled_publish_at));
+    }
+
+    if (idChanged) {
+      setTranscript(null);
+      setShowTranscript(false);
     }
 
     if (idChanged || !isStudioDirtyRef.current) {
@@ -141,6 +181,7 @@ export function ClipCard({
     clip.title,
     clip.description,
     clip.hashtags,
+    clip.pinned_comment,
     clip.scheduled_publish_at,
     clip.start_time,
     clip.end_time,
@@ -170,6 +211,7 @@ export function ClipCard({
         title: trimmedTitle.slice(0, 60),
         description,
         hashtags: parsedTags,
+        pinned_comment: pinnedComment.trim(),
         scheduled_publish_at: localInputToIso(scheduledLocal),
       });
       isDirtyRef.current = false;
@@ -219,6 +261,60 @@ export function ClipCard({
       );
     } finally {
       setRerendering(false);
+    }
+  };
+
+  const handleAiRewrite = async () => {
+    setError(null);
+    setRewriting(true);
+    try {
+      const updated = await aiRewriteClip(clip.id, {
+        tone: rewriteTone,
+        instruction: rewriteInstruction.trim() || undefined,
+      });
+      setTitle(updated.title);
+      setDescription(updated.description);
+      setHashtagsRaw(updated.hashtags.join(" "));
+      setPinnedComment(updated.pinned_comment || "");
+      setHookBanner(updated.hook_banner || "");
+      isDirtyRef.current = false;
+      onClipUpdated(updated);
+      setShowAiRewrite(false);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "AI rewrite failed."
+      );
+    } finally {
+      setRewriting(false);
+    }
+  };
+
+  const handleToggleTranscript = async () => {
+    const next = !showTranscript;
+    setShowTranscript(next);
+    if (next && !transcript && !loadingTranscript) {
+      setLoadingTranscript(true);
+      try {
+        const res = await fetchClipTranscript(clip.id);
+        setTranscript(res);
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Could not load clip transcript."
+        );
+      } finally {
+        setLoadingTranscript(false);
+      }
+    }
+  };
+
+  const copyText = async (value: string, key: "comment" | "script") => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1600);
+    } catch {
+      // Clipboard unavailable in insecure context
     }
   };
 
@@ -404,10 +500,202 @@ export function ClipCard({
           )}
         </div>
 
-        {clip.hook_reason && (
-          <div className="flex items-start gap-2 rounded-xl border border-indigo-500/20 bg-indigo-500/5 px-3 py-2 text-xs text-zinc-300">
-            <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />
-            <p className="leading-relaxed">{clip.hook_reason}</p>
+        {(clip.hook_reason ||
+          (clip.ai_insights &&
+            Object.keys(clip.ai_insights).length > 0)) && (
+          <div className="rounded-xl border border-indigo-500/20 bg-indigo-500/5 px-3 py-2 text-xs text-zinc-300">
+            <div className="flex items-start gap-2">
+              <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />
+              <div className="min-w-0 flex-1">
+                {clip.hook_reason && (
+                  <p className="leading-relaxed">{clip.hook_reason}</p>
+                )}
+                {clip.ai_insights &&
+                  typeof clip.ai_insights.hook_score === "number" && (
+                    <button
+                      type="button"
+                      onClick={() => setShowInsights((s) => !s)}
+                      className="mt-1.5 inline-flex items-center gap-1 text-[10px] font-medium text-indigo-300 hover:text-indigo-200"
+                    >
+                      <span>
+                        {showInsights
+                          ? "Hide AI Virality Breakdown"
+                          : "AI Virality Breakdown"}
+                      </span>
+                      {showInsights ? (
+                        <ChevronUp className="h-3 w-3" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3" />
+                      )}
+                    </button>
+                  )}
+              </div>
+            </div>
+
+            {showInsights && clip.ai_insights && (
+              <div className="mt-2.5 space-y-2 border-t border-indigo-500/15 pt-2">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[10px]">
+                  {(
+                    [
+                      ["Hook", clip.ai_insights.hook_score],
+                      ["Pacing", clip.ai_insights.pacing_score],
+                      ["Curiosity", clip.ai_insights.curiosity_score],
+                      ["Shareability", clip.ai_insights.share_score],
+                    ] as const
+                  ).map(([label, score]) =>
+                    typeof score === "number" ? (
+                      <div key={label} className="space-y-0.5">
+                        <div className="flex items-center justify-between text-zinc-400">
+                          <span>{label}</span>
+                          <span className="font-semibold text-zinc-200">
+                            {score}
+                          </span>
+                        </div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-emerald-400"
+                            style={{ width: `${Math.min(100, Math.max(0, score))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ) : null
+                  )}
+                </div>
+                {clip.ai_insights.improvement_tip && (
+                  <p className="rounded-lg bg-zinc-900/80 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200/90">
+                    Tip: {clip.ai_insights.improvement_tip}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* AI Packaging Rewriter & Script Viewer Toggles */}
+        <div className="flex flex-wrap gap-1.5">
+          {!isLocked && (
+            <button
+              type="button"
+              onClick={() => setShowAiRewrite((v) => !v)}
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                showAiRewrite
+                  ? "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-200"
+                  : "border-zinc-800 bg-[#08090d] text-zinc-300 hover:border-zinc-700 hover:text-white"
+              }`}
+            >
+              <Wand2 className="h-3.5 w-3.5 text-fuchsia-400" />
+              <span>AI Rewrite</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleToggleTranscript}
+            className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+              showTranscript
+                ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                : "border-zinc-800 bg-[#08090d] text-zinc-300 hover:border-zinc-700 hover:text-white"
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5 text-indigo-400" />
+            <span>Clip Script</span>
+          </button>
+        </div>
+
+        {showAiRewrite && !isLocked && (
+          <div className="space-y-2.5 rounded-xl border border-fuchsia-500/25 bg-fuchsia-500/5 p-3 text-xs">
+            <div className="flex flex-wrap gap-1">
+              {AI_REWRITE_TONES.map((t) => (
+                <button
+                  key={t.value}
+                  type="button"
+                  onClick={() => setRewriteTone(t.value)}
+                  className={`rounded-md px-2 py-1 text-[10px] font-medium transition ${
+                    rewriteTone === t.value
+                      ? "bg-fuchsia-500 text-white"
+                      : "border border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <input
+              type="text"
+              maxLength={300}
+              value={rewriteInstruction}
+              onChange={(e) => setRewriteInstruction(e.target.value)}
+              placeholder="Optional angle (e.g. target indie founders, focus on the twist)"
+              className="w-full rounded-lg border border-zinc-800 bg-[#08090d] px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder-zinc-500 focus:border-fuchsia-500 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={handleAiRewrite}
+              disabled={rewriting}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-fuchsia-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-fuchsia-500 disabled:opacity-60"
+            >
+              {rewriting ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Rewriting with Gemini...</span>
+                </>
+              ) : (
+                <>
+                  <Wand2 className="h-3.5 w-3.5" />
+                  <span>Rewrite Title, Hook, Tags &amp; Comment</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
+        {showTranscript && (
+          <div className="space-y-2 rounded-xl border border-zinc-800 bg-[#08090d] p-3 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-zinc-400">
+                Spoken Script ({formatSeconds(clip.start_time)}–
+                {formatSeconds(clip.end_time)})
+              </span>
+              {transcript?.full_text && (
+                <button
+                  type="button"
+                  onClick={() => copyText(transcript.full_text, "script")}
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-300 hover:text-white"
+                >
+                  {copiedKey === "script" ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-400" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+            {loadingTranscript ? (
+              <div className="flex items-center gap-2 py-2 text-[11px] text-zinc-400">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>Loading transcript...</span>
+              </div>
+            ) : transcript && transcript.lines.length > 0 ? (
+              <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1 text-[11px] leading-relaxed text-zinc-300">
+                {transcript.lines.map((line, i) => (
+                  <p key={`${line.start}-${i}`}>
+                    <span className="mr-1.5 font-mono text-[10px] text-indigo-400">
+                      {formatSeconds(line.start)}
+                    </span>
+                    {line.text}
+                  </p>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px] text-zinc-500">
+                Transcript unavailable for this clip.
+              </p>
+            )}
           </div>
         )}
 
@@ -686,6 +974,48 @@ export function ClipCard({
               ))}
             </div>
           )}
+        </div>
+
+        {/* AI Pinned Comment */}
+        <div>
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <label
+              htmlFor={`comment-${clip.id}`}
+              className="flex items-center gap-1 text-[11px] font-medium text-zinc-400"
+            >
+              <MessageSquareQuote className="h-3 w-3" />
+              <span>AI Pinned Comment CTA</span>
+            </label>
+            {pinnedComment.trim() && (
+              <button
+                type="button"
+                onClick={() => copyText(pinnedComment.trim(), "comment")}
+                className="inline-flex items-center gap-1 text-[10px] text-indigo-300 hover:text-indigo-200"
+              >
+                {copiedKey === "comment" ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>Copy</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+          <input
+            id={`comment-${clip.id}`}
+            type="text"
+            maxLength={280}
+            disabled={isLocked}
+            value={pinnedComment}
+            onChange={(e) => setPinnedComment(e.target.value)}
+            placeholder="AI-suggested comment to spark replies..."
+            className="w-full rounded-lg border border-zinc-800 bg-[#08090d] px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+          />
         </div>
 
         {/* Scheduled Publish Time */}

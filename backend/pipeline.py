@@ -48,16 +48,31 @@ class ClipPlan(BaseModel):
     start_time: float
     end_time: float
     virality_score: int
+    hook_score: int = 75
+    pacing_score: int = 75
+    curiosity_score: int = 75
+    share_score: int = 75
     hook_reason: str
+    improvement_tip: str = ""
     hook_banner: str = ""
     title: str
     alt_titles: list[str] = []
     description: str
     hashtags: list[str]
+    pinned_comment: str = ""
 
 
 class ClipPlanList(BaseModel):
     clips: list[ClipPlan]
+
+
+class ClipRewriteResult(BaseModel):
+    hook_banner: str = ""
+    title: str
+    alt_titles: list[str] = []
+    description: str
+    hashtags: list[str]
+    pinned_comment: str = ""
 
 
 # --------------------------------------------------------------------------- helpers
@@ -289,44 +304,16 @@ def _should_rotate_gemini_key(exc: Exception) -> bool:
     return any(tok in msg for tok in _QUOTA_OR_KEY_TOKENS)
 
 
-def analyze_with_gemini(
-    words: list[Word],
-    n: int,
-    min_dur: float = MIN_CLIP_SECONDS,
-    max_dur: float = MAX_CLIP_SECONDS,
-    custom_prompt: str | None = None,
-) -> list[ClipPlan]:
+def _generate_structured(prompt: str, schema: type[BaseModel], temperature: float = 0.4):
+    """Run Gemini structured JSON generation with multi-key failover and retries."""
     global _gemini_key_index
     if not GEMINI_API_KEYS:
         raise RuntimeError("GEMINI_API_KEY is not set in .env")
-    focus_block = (
-        f"\nAdditional creator focus instructions: {custom_prompt.strip()}\n"
-        if custom_prompt and custom_prompt.strip()
-        else ""
-    )
-    prompt = f"""You are an expert short-form video editor who creates high-retention viral YouTube Shorts.
-Below is a timestamped transcript. Each line starts with [seconds] where that line begins.
 
-Select the {n + 2} best NON-OVERLAPPING moments to cut into Shorts.
-Rules:
-- Each clip must be between {min_dur:.0f} and {max_dur:.0f} seconds long.
-- It must open with a strong pattern-interrupt hook in the first 3 seconds and finish a complete thought, payoff, or loopable ending.
-- start_time and end_time are seconds in the original video and must align with transcript timestamps.
-- virality_score is an integer from 1 to 100.
-- hook_reason: one concise sentence on why the opening grabs retention.
-- hook_banner: 3 to 6 punchy words (max 42 characters, ALL CAPS) to flash on screen for the first 3 seconds (e.g. "THE MISTAKE 90% MAKE").
-- title: max 60 characters, curiosity-driven, honest (no false claims).
-- alt_titles: 2 distinct alternative title options (each max 60 characters) for A/B testing.
-- description: 2-3 sentence SEO-friendly description with natural keywords.
-- hashtags: 6 to 8 relevant hashtags, each starting with '#', no spaces inside a tag.{focus_block}
-
-TRANSCRIPT:
-{_transcript_for_llm(words)}
-"""
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
-        response_schema=ClipPlanList,
-        temperature=0.4,
+        response_schema=schema,
+        temperature=temperature,
     )
     last_err: Exception | None = None
     total_keys = len(GEMINI_API_KEYS)
@@ -338,11 +325,11 @@ TRANSCRIPT:
         for attempt in range(2):
             try:
                 resp = client.models.generate_content(model=GEMINI_MODEL, contents=prompt, config=config)
-                parsed = resp.parsed if isinstance(resp.parsed, ClipPlanList) else None
+                parsed = resp.parsed if isinstance(resp.parsed, schema) else None
                 if parsed is None:
-                    parsed = ClipPlanList.model_validate_json(resp.text)
+                    parsed = schema.model_validate_json(resp.text)
                 _gemini_key_index = idx
-                return parsed.clips
+                return parsed
             except Exception as exc:
                 last_err = exc
                 if _should_rotate_gemini_key(exc):
@@ -356,7 +343,44 @@ TRANSCRIPT:
                     break
                 log.warning("Gemini attempt %d on key #%d failed: %s", attempt + 1, idx + 1, exc)
 
-    raise RuntimeError(f"Gemini analysis failed across {total_keys} key(s): {last_err}")
+    raise RuntimeError(f"Gemini request failed across {total_keys} key(s): {last_err}")
+
+
+def analyze_with_gemini(
+    words: list[Word],
+    n: int,
+    min_dur: float = MIN_CLIP_SECONDS,
+    max_dur: float = MAX_CLIP_SECONDS,
+    custom_prompt: str | None = None,
+) -> list[ClipPlan]:
+    focus_block = (
+        f"\nAdditional creator focus instructions: {custom_prompt.strip()}\n"
+        if custom_prompt and custom_prompt.strip()
+        else ""
+    )
+    prompt = f"""You are an expert short-form video editor who creates high-retention viral YouTube Shorts.
+Below is a timestamped transcript. Each line starts with [seconds] where that line begins.
+
+Select the {n + 2} best NON-OVERLAPPING moments to cut into Shorts.
+Rules:
+- Each clip must be between {min_dur:.0f} and {max_dur:.0f} seconds long.
+- It must open with a strong pattern-interrupt hook in the first 3 seconds and finish a complete thought, payoff, or loopable ending.
+- start_time and end_time are seconds in the original video and must align with transcript timestamps.
+- virality_score, hook_score, pacing_score, curiosity_score, share_score are integers from 1 to 100.
+- hook_reason: one concise sentence on why the opening grabs retention.
+- improvement_tip: one specific, actionable tip (max 150 chars) to make this clip perform even better (e.g. trim offset, hook framing, or CTA).
+- hook_banner: 3 to 6 punchy words (max 42 characters, ALL CAPS) to flash on screen for the first 3 seconds (e.g. "THE MISTAKE 90% MAKE").
+- title: max 60 characters, curiosity-driven, honest (no false claims).
+- alt_titles: 2 distinct alternative title options (each max 60 characters) for A/B testing.
+- description: 2-3 sentence SEO-friendly description with natural keywords.
+- hashtags: 6 to 8 relevant hashtags, each starting with '#', no spaces inside a tag.
+- pinned_comment: one short, engaging question or CTA (max 200 chars) to pin in the YouTube comments to spark replies.{focus_block}
+
+TRANSCRIPT:
+{_transcript_for_llm(words)}
+"""
+    parsed = _generate_structured(prompt, ClipPlanList, temperature=0.4)
+    return parsed.clips
 
 
 def select_clips(
@@ -393,17 +417,24 @@ def select_clips(
         if any(start < c.end_time and end > c.start_time for c in chosen):
             continue
         alt_titles = [t.strip()[:60] for t in (p.alt_titles or []) if t and t.strip()][:2]
+        clamp = lambda val: max(1, min(100, int(val)))
         chosen.append(
             ClipPlan(
                 start_time=start,
                 end_time=end,
-                virality_score=max(1, min(100, int(p.virality_score))),
+                virality_score=clamp(p.virality_score),
+                hook_score=clamp(p.hook_score),
+                pacing_score=clamp(p.pacing_score),
+                curiosity_score=clamp(p.curiosity_score),
+                share_score=clamp(p.share_score),
                 hook_reason=p.hook_reason.strip(),
+                improvement_tip=(p.improvement_tip or "").strip()[:220],
                 hook_banner=re.sub(r"\s+", " ", (p.hook_banner or "").strip())[:45].upper(),
                 title=p.title.strip()[:60],
                 alt_titles=alt_titles,
                 description=p.description.strip(),
                 hashtags=_normalize_tags(p.hashtags),
+                pinned_comment=(p.pinned_comment or "").strip()[:280],
             )
         )
         if len(chosen) == n:
@@ -674,6 +705,124 @@ def _store_rendered_clip(job_id: int, clip_id: int, out_path: Path, version: int
     return f"storage/clips/{out_path.name}"
 
 
+_TONE_GUIDANCE = {
+    "curiosity": "Open a compelling curiosity gap without clickbait lies; make viewers need the answer.",
+    "bold": "Punchy, high-conviction, contrarian framing with strong active verbs.",
+    "story": "Narrative micro-story framing focused on stakes, tension, and transformation.",
+    "educational": "Clear takeaway-first framing highlighting the exact lesson or framework.",
+    "controversial": "Respectful debate-starter angle that challenges common wisdom to drive comments.",
+    "custom": "Follow the creator's custom instruction closely while keeping YouTube Shorts best practices.",
+}
+
+
+def _extract_clip_lines(words: list[Word], start_time: float, end_time: float) -> list[dict]:
+    pad_start = max(0.0, start_time - 1.0)
+    pad_end = end_time + 1.0
+    scoped = [w for w in words if w.end >= pad_start and w.start <= pad_end]
+    lines: list[dict] = []
+    cur: list[Word] = []
+    for w in scoped:
+        cur.append(w)
+        if len(cur) >= 10 or w.word.endswith((".", "?", "!")):
+            lines.append({
+                "start": round(cur[0].start, 2),
+                "end": round(cur[-1].end, 2),
+                "text": " ".join(x.word for x in cur),
+            })
+            cur = []
+    if cur:
+        lines.append({
+            "start": round(cur[0].start, 2),
+            "end": round(cur[-1].end, 2),
+            "text": " ".join(x.word for x in cur),
+        })
+    return lines
+
+
+def get_clip_transcript_lines(clip_id: int) -> dict:
+    with SessionLocal() as db:
+        clip = db.get(Clip, clip_id)
+        if clip is None:
+            raise ValueError("Clip not found")
+        job = db.get(Job, clip.job_id)
+        if job is None:
+            raise ValueError("Parent job not found")
+        cache_key = get_job_cache_key(job)
+        words = _ensure_transcript(job, cache_key)
+        lines = _extract_clip_lines(words, clip.start_time, clip.end_time)
+        return {
+            "clip_id": clip.id,
+            "start_time": clip.start_time,
+            "end_time": clip.end_time,
+            "full_text": " ".join(line["text"] for line in lines),
+            "lines": lines,
+        }
+
+
+def rewrite_clip_with_ai(clip_id: int, tone: str, instruction: str | None = None) -> Clip:
+    with SessionLocal() as db:
+        clip = db.get(Clip, clip_id)
+        if clip is None:
+            raise ValueError("Clip not found")
+        if clip.upload_status in ("scheduled", "uploaded"):
+            raise PermissionError("This clip is already on YouTube and cannot be rewritten.")
+        job = db.get(Job, clip.job_id)
+        if job is None:
+            raise ValueError("Parent job not found")
+        cache_key = get_job_cache_key(job)
+        words = _ensure_transcript(job, cache_key)
+        lines = _extract_clip_lines(words, clip.start_time, clip.end_time)
+        transcript_excerpt = "\n".join(f"[{line['start']:.1f}s] {line['text']}" for line in lines)
+        cur_title = clip.title
+        cur_desc = clip.description
+        cur_hook = clip.hook_reason
+        video_title = job.video_title or ""
+
+    tone_guide = _TONE_GUIDANCE.get(tone, _TONE_GUIDANCE["curiosity"])
+    custom_note = (
+        f"\nCreator custom instruction: {instruction.strip()}\n"
+        if instruction and instruction.strip()
+        else ""
+    )
+    prompt = f"""You are a YouTube Shorts strategist rewriting packaging for a single clip.
+Style tone: {tone.upper()} — {tone_guide}{custom_note}
+
+Source video title: {video_title}
+Current clip title: {cur_title}
+Why this hook works: {cur_hook}
+Current description: {cur_desc}
+Spoken clip transcript:
+{transcript_excerpt or "(Transcript unavailable; refine based on existing metadata.)"}
+
+Return improved Shorts packaging:
+- hook_banner: 3 to 6 punchy words (max 42 chars, ALL CAPS) for the on-screen 3s hook.
+- title: max 60 chars, honest, high-CTR.
+- alt_titles: 2 distinct alternative titles (each max 60 chars) for A/B testing.
+- description: 2-3 sentence SEO-friendly Shorts description.
+- hashtags: 6 to 8 relevant hashtags starting with '#', no spaces inside tags.
+- pinned_comment: one conversational question or CTA (max 200 chars) to pin in comments.
+"""
+    rewritten = _generate_structured(prompt, ClipRewriteResult, temperature=0.65)
+    alt_titles = [t.strip()[:60] for t in (rewritten.alt_titles or []) if t and t.strip()][:2]
+
+    with SessionLocal() as db:
+        db_clip = db.get(Clip, clip_id)
+        if db_clip is None:
+            raise ValueError("Clip not found")
+        db_clip.hook_banner = re.sub(r"\s+", " ", (rewritten.hook_banner or "").strip())[:45].upper()
+        db_clip.title = rewritten.title.strip()[:60] or db_clip.title
+        if alt_titles:
+            db_clip.alt_titles = alt_titles
+        db_clip.description = rewritten.description.strip() or db_clip.description
+        clean_tags = _normalize_tags(rewritten.hashtags)
+        if clean_tags:
+            db_clip.hashtags = clean_tags
+        db_clip.pinned_comment = (rewritten.pinned_comment or "").strip()[:280]
+        db.commit()
+        db.refresh(db_clip)
+        return db_clip
+
+
 def rerender_single_clip(clip_id: int) -> Clip:
     """Re-cut and re-burn captions for an existing clip using cached raw media & transcript."""
     with SessionLocal() as db:
@@ -848,6 +997,14 @@ def step_analyze(job_id: int) -> dict:
                 alt_titles=p.alt_titles,
                 description=p.description,
                 hashtags=p.hashtags,
+                pinned_comment=p.pinned_comment,
+                ai_insights={
+                    "hook_score": p.hook_score,
+                    "pacing_score": p.pacing_score,
+                    "curiosity_score": p.curiosity_score,
+                    "share_score": p.share_score,
+                    "improvement_tip": p.improvement_tip,
+                },
                 caption_style=caption_style,
                 framing_mode=mode,
                 hook_overlay=hook_overlay,

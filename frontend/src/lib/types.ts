@@ -13,6 +13,22 @@ export type FramingMode = "center_crop" | "blurred_background";
 
 export type CaptionStyle = "bold_yellow" | "neon_green" | "clean_white" | "none";
 
+export type AiRewriteTone =
+  | "curiosity"
+  | "bold"
+  | "story"
+  | "educational"
+  | "controversial"
+  | "custom";
+
+export interface AiInsights {
+  hook_score?: number;
+  pacing_score?: number;
+  curiosity_score?: number;
+  share_score?: number;
+  improvement_tip?: string;
+}
+
 export interface Clip {
   id: number;
   job_id: number;
@@ -25,6 +41,8 @@ export interface Clip {
   alt_titles: string[];
   description: string;
   hashtags: string[];
+  pinned_comment: string;
+  ai_insights: AiInsights;
   caption_style: CaptionStyle;
   framing_mode: FramingMode;
   hook_overlay: boolean;
@@ -91,7 +109,27 @@ export interface ClipUpdatePayload {
   description?: string;
   hashtags?: string[];
   hook_banner?: string;
+  pinned_comment?: string;
   scheduled_publish_at?: string | null;
+}
+
+export interface AiRewritePayload {
+  tone: AiRewriteTone;
+  instruction?: string;
+}
+
+export interface ClipTranscriptLine {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface ClipTranscriptOut {
+  clip_id: number;
+  start_time: number;
+  end_time: number;
+  full_text: string;
+  lines: ClipTranscriptLine[];
 }
 
 export interface ClipRerenderPayload {

@@ -6,6 +6,7 @@ from utils import iso_utc
 
 CAPTION_STYLE_PATTERN = "^(bold_yellow|neon_green|clean_white|none)$"
 FRAMING_MODE_PATTERN = "^(center_crop|blurred_background)$"
+AI_REWRITE_TONE_PATTERN = "^(curiosity|bold|story|educational|controversial|custom)$"
 
 
 class JobCreate(BaseModel):
@@ -59,6 +60,8 @@ class ClipOut(BaseModel):
     alt_titles: list[str] = []
     description: str
     hashtags: list[str]
+    pinned_comment: str = ""
+    ai_insights: dict = Field(default_factory=dict)
     caption_style: str = "bold_yellow"
     framing_mode: str = "center_crop"
     hook_overlay: bool = True
@@ -68,6 +71,16 @@ class ClipOut(BaseModel):
     scheduled_publish_at: datetime | None
     youtube_video_id: str | None
     upload_status: str
+
+    @field_validator("pinned_comment", mode="before")
+    @classmethod
+    def _default_pinned_comment(cls, v):
+        return v or ""
+
+    @field_validator("ai_insights", mode="before")
+    @classmethod
+    def _default_ai_insights(cls, v):
+        return v if isinstance(v, dict) else {}
 
     @field_serializer("scheduled_publish_at")
     def _ser_dt(self, v: datetime | None):
@@ -105,6 +118,7 @@ class ClipUpdate(BaseModel):
     description: str | None = None
     hashtags: list[str] | None = None
     hook_banner: str | None = Field(default=None, max_length=80)
+    pinned_comment: str | None = Field(default=None, max_length=500)
     scheduled_publish_at: datetime | None = None
 
     @field_validator("hashtags")
@@ -151,3 +165,22 @@ class StorageStatsOut(BaseModel):
     clip_files: int
     clip_bytes: int
     transcript_files: int
+
+
+class AiRewriteRequest(BaseModel):
+    tone: str = Field(default="curiosity", pattern=AI_REWRITE_TONE_PATTERN)
+    instruction: str | None = Field(default=None, max_length=300)
+
+
+class ClipTranscriptLine(BaseModel):
+    start: float
+    end: float
+    text: str
+
+
+class ClipTranscriptOut(BaseModel):
+    clip_id: int
+    start_time: float
+    end_time: float
+    full_text: str
+    lines: list[ClipTranscriptLine]

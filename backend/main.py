@@ -22,12 +22,14 @@ from config import (
 from database import SessionLocal, get_db, init_db
 from models import Clip, Job
 from pipeline import (
-    get_job_cache_key, mark_job_failed, rerender_single_clip, run_pipeline,
-    step_analyze, step_download, step_finalize, step_render_clip, step_transcribe,
+    get_clip_transcript_lines, get_job_cache_key, mark_job_failed, rerender_single_clip,
+    rewrite_clip_with_ai, run_pipeline, step_analyze, step_download, step_finalize,
+    step_render_clip, step_transcribe,
 )
 from schemas import (
-    BatchScheduleRequest, BlobJobCreate, ClipOut, ClipRerenderRequest, ClipUpdate,
-    JobCreate, JobOut, ScheduleClipOut, ScheduleClipRequest, StorageStatsOut,
+    AiRewriteRequest, BatchScheduleRequest, BlobJobCreate, ClipOut, ClipRerenderRequest,
+    ClipTranscriptOut, ClipUpdate, JobCreate, JobOut, ScheduleClipOut, ScheduleClipRequest,
+    StorageStatsOut,
 )
 from utils import extract_youtube_id, to_naive_utc
 
@@ -285,12 +287,33 @@ def update_clip(clip_id: int, body: ClipUpdate, db: Session = Depends(get_db)):
     data = body.model_dump(exclude_unset=True)
     if "scheduled_publish_at" in data:
         clip.scheduled_publish_at = to_naive_utc(data["scheduled_publish_at"])
-    for field in ("title", "description", "hashtags", "hook_banner"):
+    for field in ("title", "description", "hashtags", "hook_banner", "pinned_comment"):
         if field in data and data[field] is not None:
             setattr(clip, field, data[field])
     db.commit()
     db.refresh(clip)
     return ClipOut.model_validate(clip)
+
+
+@app.post("/api/clips/{clip_id}/ai-rewrite", response_model=ClipOut)
+def ai_rewrite_clip(clip_id: int, body: AiRewriteRequest):
+    try:
+        updated = rewrite_clip_with_ai(clip_id, tone=body.tone, instruction=body.instruction)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, f"AI rewrite failed: {exc}") from exc
+    return ClipOut.model_validate(updated)
+
+
+@app.get("/api/clips/{clip_id}/transcript", response_model=ClipTranscriptOut)
+def get_clip_transcript(clip_id: int):
+    try:
+        return get_clip_transcript_lines(clip_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @app.post("/api/clips/{clip_id}/rerender", response_model=ClipOut)

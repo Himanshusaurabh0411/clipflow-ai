@@ -41,6 +41,7 @@ def get_db():
 def _column_migrations() -> dict[str, dict[str, str]]:
     bool_true = "BOOLEAN DEFAULT 1" if IS_SQLITE else "BOOLEAN DEFAULT TRUE"
     json_arr = "JSON DEFAULT '[]'" if IS_SQLITE else "JSON DEFAULT '[]'::json"
+    json_obj = "JSON DEFAULT '{}'" if IS_SQLITE else "JSON DEFAULT '{}'::json"
     float_t = "FLOAT" if IS_SQLITE else "DOUBLE PRECISION"
     return {
         "jobs": {
@@ -56,6 +57,8 @@ def _column_migrations() -> dict[str, dict[str, str]]:
         "clips": {
             "hook_banner": "VARCHAR(80) DEFAULT ''",
             "alt_titles": json_arr,
+            "pinned_comment": "TEXT DEFAULT ''",
+            "ai_insights": json_obj,
             "caption_style": "VARCHAR(30) DEFAULT 'bold_yellow'",
             "framing_mode": "VARCHAR(30) DEFAULT 'center_crop'",
             "hook_overlay": bool_true,

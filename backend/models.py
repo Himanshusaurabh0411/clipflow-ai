@@ -54,6 +54,8 @@ class Clip(Base):
     alt_titles: Mapped[list] = mapped_column(JSON, default=list)
     description: Mapped[str] = mapped_column(Text, default="")
     hashtags: Mapped[list] = mapped_column(JSON, default=list)
+    pinned_comment: Mapped[str] = mapped_column(Text, default="")
+    ai_insights: Mapped[dict] = mapped_column(JSON, default=dict)
     caption_style: Mapped[str] = mapped_column(String(30), default="bold_yellow")
     framing_mode: Mapped[str] = mapped_column(String(30), default="center_crop")
     hook_overlay: Mapped[bool] = mapped_column(Boolean, default=True)

@@ -1,7 +1,9 @@
 import type {
+  AiRewritePayload,
   BlobJobCreatePayload,
   Clip,
   ClipRerenderPayload,
+  ClipTranscriptOut,
   ClipUpdatePayload,
   Job,
   JobCreatePayload,
@@ -169,6 +171,20 @@ export function rerenderClip(
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export function aiRewriteClip(
+  clipId: number,
+  payload: AiRewritePayload
+): Promise<Clip> {
+  return request<Clip>(`/api/clips/${clipId}/ai-rewrite`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchClipTranscript(clipId: number): Promise<ClipTranscriptOut> {
+  return request<ClipTranscriptOut>(`/api/clips/${clipId}/transcript`);
 }
 
 export function scheduleClip(clipId: number, publishNow = false): Promise<Clip> {
