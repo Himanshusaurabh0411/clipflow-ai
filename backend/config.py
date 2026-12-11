@@ -80,7 +80,7 @@ GEMINI_API_KEYS = _parse_api_keys(
     os.getenv("GEMINI_API_KEYS", ""),
 )
 GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip()
 WHISPER_MODEL = os.getenv(
     "WHISPER_MODEL",
     "tiny" if ON_VERCEL else ("base" if _on_railway else "small"),

@@ -26,6 +26,8 @@ export interface AiInsights {
   pacing_score?: number;
   curiosity_score?: number;
   share_score?: number;
+  replay_score?: number;
+  engagement_label?: string;
   improvement_tip?: string;
   ig_caption?: string;
   ig_hashtags?: string[];

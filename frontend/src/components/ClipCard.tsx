@@ -996,6 +996,18 @@ export function ClipCard({
           <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-300">
             9:16 · 1080×1920
           </span>
+          {(clip.ai_insights?.engagement_label ||
+            typeof clip.ai_insights?.replay_score === "number") && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-200">
+              <Flame className="h-3 w-3 text-amber-400" />
+              <span>
+                {clip.ai_insights?.engagement_label || "Peak"}
+                {clip.ai_insights?.replay_score
+                  ? ` ${clip.ai_insights.replay_score}%`
+                  : ""}
+              </span>
+            </span>
+          )}
           <span
             className={`rounded-md border px-2 py-0.5 font-medium ${
               durationSec <= 60

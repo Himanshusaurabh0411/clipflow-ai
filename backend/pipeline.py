@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import threading
+from array import array
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -69,6 +70,8 @@ class ClipPlan(BaseModel):
     cover_text: str = ""
     cover_offset_sec: float = 1.5
     music_vibe: str = ""
+    replay_score: int = 0
+    engagement_label: str = ""
 
 
 class ClipPlanList(BaseModel):
@@ -225,6 +228,163 @@ def _yt_cookie_args(cookies_override: str | None = None):
         cookie_path.unlink(missing_ok=True)
 
 
+def _extract_yt_engagement_meta(info_path: Path, cache_key: str) -> dict:
+    """Extract YouTube Most Replayed heatmap & chapters from yt-dlp info.json."""
+    meta: dict = {"heatmap": [], "chapters": [], "audio_peaks": []}
+    try:
+        raw = json.loads(info_path.read_text(encoding="utf-8"))
+        heatmap = []
+        for b in raw.get("heatmap") or []:
+            val = float(b.get("value") or 0.0)
+            st = float(b.get("start_time") or 0.0)
+            en = float(b.get("end_time") or st)
+            if en > st and val > 0:
+                heatmap.append({"s": round(st, 1), "e": round(en, 1), "v": round(val, 3)})
+        meta["heatmap"] = heatmap
+        chapters = []
+        for ch in (raw.get("chapters") or [])[:40]:
+            title = str(ch.get("title") or "").strip()
+            st = float(ch.get("start_time") or 0.0)
+            en = float(ch.get("end_time") or st)
+            if title and en > st:
+                chapters.append({"s": round(st, 1), "e": round(en, 1), "t": title[:80]})
+        meta["chapters"] = chapters
+    except Exception as exc:
+        log.info("Could not parse info.json engagement metadata: %s", exc)
+    meta_file = TRANSCRIPTS_DIR / f"{cache_key}.meta.json"
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+    return meta
+
+
+def _load_engagement_meta(cache_key: str) -> dict:
+    meta_file = TRANSCRIPTS_DIR / f"{cache_key}.meta.json"
+    if meta_file.exists():
+        try:
+            return json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"heatmap": [], "chapters": [], "audio_peaks": []}
+
+
+def _detect_audio_energy_peaks(mp3_path: Path, top_k: int = 10) -> list[dict]:
+    """Fast 1kHz PCM scan (~0.2s for 50m audio) finding top audience reaction/speech bursts."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(mp3_path), "-ac", "1", "-ar", "1000", "-f", "s16le", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=25,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        samples = array("h")
+        raw_len = len(proc.stdout) - (len(proc.stdout) % 2)
+        samples.frombytes(proc.stdout[:raw_len])
+        sec_energies: list[float] = []
+        step = 1000  # 1s windows at 1kHz
+        for i in range(0, len(samples), step):
+            chunk = samples[i : i + step]
+            if not chunk:
+                continue
+            rms = (sum(x * x for x in chunk) / len(chunk)) ** 0.5
+            sec_energies.append(rms)
+        if not sec_energies:
+            return []
+        peak_max = max(sec_energies) or 1.0
+        # Average into 10s windows so sustained laughter/punchline exchanges beat single pops
+        win = 10
+        windows: list[tuple[float, float, int]] = []
+        for start_s in range(0, len(sec_energies), win):
+            seg = sec_energies[start_s : start_s + win]
+            avg = sum(seg) / len(seg)
+            score = max(1, min(100, int(round(100 * avg / peak_max))))
+            windows.append((float(start_s), float(start_s + len(seg)), score))
+        picked: list[dict] = []
+        for s, e, sc in sorted(windows, key=lambda x: x[2], reverse=True):
+            if any(abs(s - p["s"]) < 25.0 for p in picked):
+                continue
+            picked.append({"s": s, "e": e, "v": sc})
+            if len(picked) >= top_k:
+                break
+        return sorted(picked, key=lambda x: x["s"])
+    except Exception as exc:
+        log.info("Audio energy peak scan skipped: %s", exc)
+        return []
+
+
+def _format_engagement_context(meta: dict) -> str:
+    sections: list[str] = []
+    heatmap = meta.get("heatmap") or []
+    if heatmap:
+        top_hm = sorted(heatmap, key=lambda b: b.get("v", 0), reverse=True)[:10]
+        picked_hm: list[dict] = []
+        for b in top_hm:
+            if any(abs(b["s"] - p["s"]) < 25.0 for p in picked_hm):
+                continue
+            picked_hm.append(b)
+        lines = [
+            f"- {b['s']:.0f}s to {b['e']:.0f}s (Most Replayed score: {int(round(b['v'] * 100))}%)"
+            for b in picked_hm[:8]
+        ]
+        if lines:
+            sections.append("YOUTUBE MOST REPLAYED VIEWER PEAKS:\n" + "\n".join(lines))
+
+    peaks = meta.get("audio_peaks") or []
+    if peaks:
+        top_pk = sorted(peaks, key=lambda b: b.get("v", 0), reverse=True)[:8]
+        lines = [
+            f"- {p['s']:.0f}s to {p['e']:.0f}s (Audience/Audio Energy Peak: {p['v']}%)"
+            for p in top_pk
+        ]
+        if lines:
+            sections.append("HIGHEST AUDIENCE / AUDIO REACTION SPIKES:\n" + "\n".join(lines))
+
+    chapters = meta.get("chapters") or []
+    if chapters:
+        lines = [f"- {c['s']:.0f}s–{c['e']:.0f}s: {c['t']}" for c in chapters[:20]]
+        sections.append("VIDEO CHAPTERS:\n" + "\n".join(lines))
+
+    if not sections:
+        return ""
+    return (
+        "\nENGAGEMENT SIGNALS (CRITICAL — DO NOT PICK RANDOM PARTS):\n"
+        "Strongly prioritize moments overlapping or building directly into these Most Replayed / "
+        "Audio Reaction Peak windows. Start the clip 4–10 seconds BEFORE the peak so viewers get "
+        "the setup hook, the climax, and the payoff:\n\n"
+        + "\n\n".join(sections)
+        + "\n"
+    )
+
+
+def _score_plan_engagement(p: ClipPlan, meta: dict) -> ClipPlan:
+    heatmap = meta.get("heatmap") or []
+    peaks = meta.get("audio_peaks") or []
+    replay_score = 0
+    label = ""
+    hm_vals = [
+        float(b.get("v") or 0.0)
+        for b in heatmap
+        if float(b.get("e") or 0.0) >= p.start_time and float(b.get("s") or 0.0) <= p.end_time
+    ]
+    if hm_vals:
+        replay_score = max(1, min(100, int(round(max(hm_vals) * 100))))
+        label = "Most Replayed Peak" if replay_score >= 70 else "High Replay"
+    elif peaks:
+        pk_vals = [
+            int(b.get("v") or 0)
+            for b in peaks
+            if float(b.get("e") or 0.0) >= p.start_time - 5 and float(b.get("s") or 0.0) <= p.end_time + 5
+        ]
+        if pk_vals:
+            replay_score = max(1, min(100, max(pk_vals)))
+            label = "Peak Reaction" if replay_score >= 70 else "High Energy"
+    if not label:
+        label = "Top AI Hook"
+    return p.model_copy(update={"replay_score": replay_score, "engagement_label": label})
+
+
 def download_video(
     url: str,
     job_id: int,
@@ -254,7 +414,7 @@ def download_video(
     with _yt_cookie_args(cookies_override) as cookie_args:
         cmd = [
             "yt-dlp", "--no-playlist", "-q", "--no-warnings", "--force-overwrites",
-            "--concurrent-fragments", "8", *cookie_args,
+            "--write-info-json", "--concurrent-fragments", "8", *cookie_args,
             "-f", YTDLP_FORMAT, "--merge-output-format", "mp4",
             "-o", str(out), "--print", "title", "--no-simulate", url,
         ]
@@ -268,6 +428,9 @@ def download_video(
                 "Attach your cookies.txt below (for YouTube URLs on Vercel) or switch to 'Upload File' above (fast & works 100%)."
             )
         raise RuntimeError(f"yt-dlp failed: {err_text[-800:]}")
+    for info_candidate in RAW_DIR.glob(f"{cache_key}*.info.json"):
+        _extract_yt_engagement_meta(info_candidate, cache_key)
+        info_candidate.unlink(missing_ok=True)
     title = (proc.stdout.strip().splitlines() or ["Untitled video"])[-1]
     return title, out
 
@@ -452,7 +615,12 @@ def transcribe(video: Path | str, job_id: int, cache_key: str) -> tuple[list[Wor
     max_whisper_dur = 240.0 if ON_VERCEL else 480.0
     if probe_dur > max_whisper_dur:
         mp3_path = TRANSCRIPTS_DIR / f"{cache_key}.mp3"
-        _extract_audio_mp3(video, mp3_path)
+        if not mp3_path.exists():
+            _extract_audio_mp3(video, mp3_path)
+        meta = _load_engagement_meta(cache_key)
+        if not meta.get("audio_peaks"):
+            meta["audio_peaks"] = _detect_audio_energy_peaks(mp3_path)
+            (TRANSCRIPTS_DIR / f"{cache_key}.meta.json").write_text(json.dumps(meta), encoding="utf-8")
         audio_blob_url = ""
         if is_blob_enabled():
             audio_blob_url = upload_file(
@@ -467,6 +635,7 @@ def transcribe(video: Path | str, job_id: int, cache_key: str) -> tuple[list[Wor
                 "mode": "gemini_audio",
                 "duration": probe_dur,
                 "audio_blob_url": audio_blob_url,
+                "engagement": meta,
                 "words": [],
             }),
             encoding="utf-8",
@@ -577,8 +746,8 @@ def _candidate_gemini_models() -> list[str]:
     ordered: list[str] = []
     for m in (
         GEMINI_MODEL,
-        "gemini-3.5-flash-lite",
         "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
         "gemini-3-flash-preview",
     ):
         clean = (m or "").strip()
@@ -699,10 +868,12 @@ def analyze_with_gemini(
     min_dur: float = MIN_CLIP_SECONDS,
     max_dur: float = MAX_CLIP_SECONDS,
     custom_prompt: str | None = None,
+    engagement_meta: dict | None = None,
 ) -> list[ClipPlan]:
+    engagement_block = _format_engagement_context(engagement_meta or {})
     prompt = f"""You are an expert short-form video strategist who packages high-retention viral YouTube Shorts & Instagram Reels.
 Below is a timestamped transcript. Each line starts with [seconds] where that line begins.
-
+{engagement_block}
 {_clip_packaging_rules(n, min_dur, max_dur, custom_prompt)}
 
 TRANSCRIPT:
@@ -719,14 +890,16 @@ def analyze_audio_with_gemini(
     min_dur: float = MIN_CLIP_SECONDS,
     max_dur: float = MAX_CLIP_SECONDS,
     custom_prompt: str | None = None,
+    engagement_meta: dict | None = None,
 ) -> list[ClipPlan]:
+    engagement_block = _format_engagement_context(engagement_meta or {})
     prompt = f"""You are an expert short-form video strategist who packages high-retention viral YouTube Shorts & Instagram Reels.
-Listen to the attached audio track (total duration {total_duration:.1f} seconds) and pick the highest-retention moments directly from the spoken audio.
-
+Listen to the attached audio track (total duration {total_duration:.1f} seconds) and select the highest-retention, most replayed moments rather than random quiet segments.
+{engagement_block}
 {_clip_packaging_rules(n, min_dur, max_dur, custom_prompt)}
 Make sure every start_time >= 0 and every end_time <= {total_duration:.1f}.
 """
-    parsed = _generate_structured(prompt, ClipPlanList, temperature=0.4, audio_file=audio_path)
+    parsed = _generate_structured(prompt, ClipPlanList, temperature=0.35, audio_file=audio_path)
     return parsed.clips
 
 
@@ -756,6 +929,8 @@ def _normalize_plan(p: ClipPlan, start: float, end: float) -> ClipPlan:
         cover_text=re.sub(r"\s+", " ", (p.cover_text or "").strip())[:40].upper(),
         cover_offset_sec=cov_off,
         music_vibe=(p.music_vibe or "").strip()[:80],
+        replay_score=max(0, min(100, int(p.replay_score or 0))),
+        engagement_label=(p.engagement_label or "").strip()[:40],
     )
 
 
@@ -768,7 +943,7 @@ def select_clips_audio(
 ) -> list[ClipPlan]:
     target_mid = (min_dur + max_dur) / 2.0
     chosen: list[ClipPlan] = []
-    for p in sorted(plans, key=lambda c: c.virality_score, reverse=True):
+    for p in sorted(plans, key=lambda c: (c.replay_score, c.virality_score), reverse=True):
         start = max(0.0, float(p.start_time))
         end = min(total_duration, float(p.end_time)) if total_duration > 0 else float(p.end_time)
         if end - start > max_dur:
@@ -804,7 +979,7 @@ def select_clips(
     target_mid = (min_dur + max_dur) / 2.0
     chosen: list[ClipPlan] = []
 
-    for p in sorted(plans, key=lambda c: c.virality_score, reverse=True):
+    for p in sorted(plans, key=lambda c: (c.replay_score, c.virality_score), reverse=True):
         si = min(range(len(starts)), key=lambda i: abs(starts[i] - p.start_time))
         start = starts[si]
         ei = min(range(len(ends)), key=lambda i: abs(ends[i] - p.end_time))
@@ -1027,13 +1202,13 @@ def render_clip(
             video_args += ["-an"]
 
     audio_args = (
-        ["-af", "dynaudnorm=f=150:g=7", "-c:a", "aac", "-b:a", "160k", "-ac", "2"]
+        ["-af", "volume=1.35", "-c:a", "aac", "-b:a", "160k", "-ac", "2"]
         if has_audio
         else []
     )
 
     sw_codec = [
-        "-c:v", "libx264", "-crf", "21", "-preset", "superfast",
+        "-c:v", "libx264", "-crf", "22", "-preset", "ultrafast" if ON_VERCEL else "superfast",
         "-threads", "2" if ON_VERCEL else "0",
     ]
     hw_codec = ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M", "-allow_sw", "1"]
@@ -1082,6 +1257,7 @@ def _ensure_transcript_meta(job: Job, cache_key: str) -> dict:
                 "mode": payload.get("mode", "words"),
                 "duration": float(payload.get("duration") or (words[-1].end if words else 0.0)),
                 "audio_blob_url": payload.get("audio_blob_url", ""),
+                "engagement": payload.get("engagement") or _load_engagement_meta(cache_key),
                 "words": words,
             }
         except Exception:
@@ -1095,9 +1271,10 @@ def _ensure_transcript_meta(job: Job, cache_key: str) -> dict:
             "mode": payload.get("mode", "words"),
             "duration": float(payload.get("duration") or (words[-1].end if words else 0.0)),
             "audio_blob_url": payload.get("audio_blob_url", ""),
+            "engagement": payload.get("engagement") or _load_engagement_meta(cache_key),
             "words": words,
         }
-    return {"mode": "words", "duration": 0.0, "audio_blob_url": "", "words": []}
+    return {"mode": "words", "duration": 0.0, "audio_blob_url": "", "engagement": _load_engagement_meta(cache_key), "words": []}
 
 
 def _ensure_transcript(job: Job, cache_key: str) -> list[Word]:
@@ -1408,6 +1585,22 @@ def step_download(job_id: int, youtube_cookies: str | None = None) -> dict:
     if title:
         fields["video_title"] = title[:500]
 
+    # Pre-prepare tiny MP3 + energy peaks right while local video is on disk (saves ~20s in transcribeStep)
+    probe_dur = _probe_media_duration(video)
+    max_whisper_dur = 240.0 if ON_VERCEL else 480.0
+    if probe_dur > max_whisper_dur:
+        _, _ = transcribe(video, job_id, cache_key)
+        t_file = TRANSCRIPTS_DIR / f"{cache_key}.json"
+        if is_blob_enabled() and t_file.exists():
+            fields["transcript_blob_url"] = upload_bytes(
+                t_file.read_bytes(),
+                f"transcripts/{cache_key}.json",
+                content_type="application/json",
+                add_random_suffix=False,
+            )
+            fields["status"] = "analyzing"
+            fields["progress_percent"] = 55
+
     if is_blob_enabled():
         raw_blob_url = upload_file(
             video,
@@ -1499,11 +1692,19 @@ def step_analyze(job_id: int) -> dict:
         words = meta["words"]
         total_dur = float(meta["duration"] or 0.0)
         audio_blob_url = str(meta.get("audio_blob_url") or "")
+        engagement_meta = meta.get("engagement") or _load_engagement_meta(cache_key)
 
     _set_job(job_id, status="analyzing", progress_percent=57)
     if words:
+        raw_plans = [
+            _score_plan_engagement(p, engagement_meta)
+            for p in analyze_with_gemini(
+                words, n, min_dur=min_dur, max_dur=max_dur,
+                custom_prompt=custom_prompt, engagement_meta=engagement_meta,
+            )
+        ]
         plans = select_clips(
-            analyze_with_gemini(words, n, min_dur=min_dur, max_dur=max_dur, custom_prompt=custom_prompt),
+            raw_plans,
             words,
             n,
             min_dur=min_dur,
@@ -1515,15 +1716,20 @@ def step_analyze(job_id: int) -> dict:
             download_to_file(audio_blob_url, mp3_path)
         if not mp3_path.exists():
             raise RuntimeError("Prepared audio track is missing; cannot analyze long video.")
-        plans = select_clips_audio(
-            analyze_audio_with_gemini(
+        raw_plans = [
+            _score_plan_engagement(p, engagement_meta)
+            for p in analyze_audio_with_gemini(
                 mp3_path,
                 total_dur,
                 n,
                 min_dur=min_dur,
                 max_dur=max_dur,
                 custom_prompt=custom_prompt,
-            ),
+                engagement_meta=engagement_meta,
+            )
+        ]
+        plans = select_clips_audio(
+            raw_plans,
             total_dur,
             n,
             min_dur=min_dur,
@@ -1533,6 +1739,12 @@ def step_analyze(job_id: int) -> dict:
             mp3_path.unlink(missing_ok=True)
     else:
         raise RuntimeError("Transcript is missing; cannot analyze clips.")
+
+    plans = sorted(
+        (_score_plan_engagement(p, engagement_meta) for p in plans),
+        key=lambda c: (c.replay_score, c.virality_score),
+        reverse=True,
+    )
 
     with SessionLocal() as db:
         db.query(Clip).filter(Clip.job_id == job_id).delete()
@@ -1554,6 +1766,8 @@ def step_analyze(job_id: int) -> dict:
                     "pacing_score": p.pacing_score,
                     "curiosity_score": p.curiosity_score,
                     "share_score": p.share_score,
+                    "replay_score": p.replay_score,
+                    "engagement_label": p.engagement_label,
                     "improvement_tip": p.improvement_tip,
                     "ig_caption": p.ig_caption,
                     "ig_hashtags": p.ig_hashtags,
