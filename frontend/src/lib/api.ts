@@ -132,11 +132,17 @@ export function createBlobJob(payload: BlobJobCreatePayload): Promise<Job> {
   });
 }
 
-export async function triggerJobWorkflow(jobId: number): Promise<void> {
+export async function triggerJobWorkflow(
+  jobId: number,
+  youtubeCookies?: string | null
+): Promise<void> {
   const res = await fetch("/api/jobs/run", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jobId }),
+    body: JSON.stringify({
+      jobId,
+      ...(youtubeCookies ? { youtubeCookies } : {}),
+    }),
     cache: "no-store",
   });
   if (!res.ok) {

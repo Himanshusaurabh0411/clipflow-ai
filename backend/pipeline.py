@@ -205,22 +205,32 @@ def _get_whisper_model():
 
 # --------------------------------------------------------------------------- download
 @contextmanager
-def _yt_cookie_args():
-    """Yield optional `--cookies <tmpfile>` args if YOUTUBE_COOKIES env var is configured."""
-    if not YOUTUBE_COOKIES:
+def _yt_cookie_args(cookies_override: str | None = None):
+    """Yield optional `--cookies <tmpfile>` args if user/env cookies are provided."""
+    raw = (cookies_override or "").strip() or YOUTUBE_COOKIES
+    if not raw:
         yield []
         return
     fd, path_str = tempfile.mkstemp(prefix="yt_cookies_", suffix=".txt")
     cookie_path = Path(path_str)
     try:
-        os.write(fd, YOUTUBE_COOKIES.encode("utf-8"))
+        os.write(fd, raw.encode("utf-8"))
         os.close(fd)
+        try:
+            os.chmod(path_str, 0o600)
+        except Exception:
+            pass
         yield ["--cookies", str(cookie_path)]
     finally:
         cookie_path.unlink(missing_ok=True)
 
 
-def download_video(url: str, job_id: int, cache_key: str) -> tuple[str, Path]:
+def download_video(
+    url: str,
+    job_id: int,
+    cache_key: str,
+    cookies_override: str | None = None,
+) -> tuple[str, Path]:
     out = RAW_DIR / f"{cache_key}.mp4"
     if out.exists() and out.stat().st_size > 1024:
         log.info("Job %s reusing cached video %s", job_id, out.name)
@@ -233,7 +243,7 @@ def download_video(url: str, job_id: int, cache_key: str) -> tuple[str, Path]:
             )
         if prev and prev[0]:
             return prev[0], out
-        with _yt_cookie_args() as cookie_args:
+        with _yt_cookie_args(cookies_override) as cookie_args:
             probe = subprocess.run(
                 ["yt-dlp", "--no-playlist", *cookie_args, "--get-title", url],
                 capture_output=True, text=True,
@@ -241,7 +251,7 @@ def download_video(url: str, job_id: int, cache_key: str) -> tuple[str, Path]:
         title = (probe.stdout.strip().splitlines() or ["Untitled video"])[-1]
         return title, out
 
-    with _yt_cookie_args() as cookie_args:
+    with _yt_cookie_args(cookies_override) as cookie_args:
         cmd = [
             "yt-dlp", "--no-playlist", "-q", "--no-warnings", "--force-overwrites",
             "--concurrent-fragments", "8", *cookie_args,
@@ -255,8 +265,7 @@ def download_video(url: str, job_id: int, cache_key: str) -> tuple[str, Path]:
         if "confirm you" in lower or "not a bot" in lower or "cookies" in lower:
             raise RuntimeError(
                 "YouTube blocked this cloud server IP with a bot check. "
-                "Switch to 'Upload File' above to upload an MP4 directly (fast & works 100%), "
-                "or add YOUTUBE_COOKIES in Vercel env vars / run ClipFlow locally on your Mac."
+                "Attach your cookies.txt below (for YouTube URLs on Vercel) or switch to 'Upload File' above (fast & works 100%)."
             )
         raise RuntimeError(f"yt-dlp failed: {err_text[-800:]}")
     title = (proc.stdout.strip().splitlines() or ["Untitled video"])[-1]
@@ -288,7 +297,11 @@ def _save_transcript_cache(cache_key: str, words: list[Word], duration: float) -
     cache_file.write_text(json.dumps(data), encoding="utf-8")
 
 
-def fetch_youtube_transcript_words(url: str, cache_key: str) -> tuple[list[Word], float] | None:
+def fetch_youtube_transcript_words(
+    url: str,
+    cache_key: str,
+    cookies_override: str | None = None,
+) -> tuple[list[Word], float] | None:
     """Fast path: fetch YouTube's timed json3 subtitles in ~1-2s instead of running CPU Whisper."""
     if not url or url.startswith("local://"):
         return None
@@ -296,7 +309,7 @@ def fetch_youtube_transcript_words(url: str, cache_key: str) -> tuple[list[Word]
     for stale in TRANSCRIPTS_DIR.glob(f"{cache_key}_sub*.json3"):
         stale.unlink(missing_ok=True)
     try:
-        with _yt_cookie_args() as cookie_args:
+        with _yt_cookie_args(cookies_override) as cookie_args:
             subprocess.run(
                 [
                     "yt-dlp", "--no-playlist", "-q", "--no-warnings", *cookie_args,
@@ -1367,7 +1380,7 @@ def mark_job_failed(job_id: int, error_message: str) -> None:
     _set_job(job_id, status="failed", error_message=error_message[:2000])
 
 
-def step_download(job_id: int) -> dict:
+def step_download(job_id: int, youtube_cookies: str | None = None) -> dict:
     with SessionLocal() as db:
         job = db.get(Job, job_id)
         if job is None:
@@ -1389,7 +1402,7 @@ def step_download(job_id: int) -> dict:
         video = existing_local
         title = None
     else:
-        title, video = download_video(url, job_id, cache_key)
+        title, video = download_video(url, job_id, cache_key, cookies_override=youtube_cookies)
 
     fields: dict = {"status": "transcribing", "progress_percent": 20}
     if title:
@@ -1410,7 +1423,7 @@ def step_download(job_id: int) -> dict:
     return {"job_id": job_id, "raw_blob_url": raw_blob_url}
 
 
-def step_transcribe(job_id: int) -> dict:
+def step_transcribe(job_id: int, youtube_cookies: str | None = None) -> dict:
     with SessionLocal() as db:
         job = db.get(Job, job_id)
         if job is None:
@@ -1427,7 +1440,7 @@ def step_transcribe(job_id: int) -> dict:
 
     fast = load_cached_transcript(cache_key)
     if fast is None:
-        fast = fetch_youtube_transcript_words(url, cache_key)
+        fast = fetch_youtube_transcript_words(url, cache_key, cookies_override=youtube_cookies)
     if fast is None:
         with SessionLocal() as db:
             job = db.get(Job, job_id)
@@ -1672,18 +1685,18 @@ def step_finalize(job_id: int) -> dict:
     return {"job_id": job_id, "status": "completed", "clip_ids": rendered}
 
 
-def run_pipeline(job_id: int) -> None:
+def run_pipeline(job_id: int, youtube_cookies: str | None = None) -> None:
     with _PIPELINE_LOCK:
         try:
-            _run(job_id)
+            _run(job_id, youtube_cookies=youtube_cookies)
         except Exception as exc:
             log.exception("Job %s failed", job_id)
             mark_job_failed(job_id, str(exc))
 
 
-def _run(job_id: int) -> None:
-    step_download(job_id)
-    step_transcribe(job_id)
+def _run(job_id: int, youtube_cookies: str | None = None) -> None:
+    step_download(job_id, youtube_cookies=youtube_cookies)
+    step_transcribe(job_id, youtube_cookies=youtube_cookies)
     analysis = step_analyze(job_id)
     clip_ids = analysis["clip_ids"]
 

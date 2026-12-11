@@ -52,6 +52,8 @@ export default function DashboardPage() {
   const [activeJob, setActiveJob] = useState<Job | null>(null);
   const [sourceMode, setSourceMode] = useState<"url" | "file">("url");
   const [uploadPercent, setUploadPercent] = useState<number | null>(null);
+  const [youtubeCookies, setYoutubeCookies] = useState("");
+  const [showCookiesDrawer, setShowCookiesDrawer] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -71,6 +73,28 @@ export default function DashboardPage() {
       setStorageStats(await fetchStorageStats());
     } catch {
       // ignore transient errors
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("clipflow_yt_cookies");
+      if (saved) setYoutubeCookies(saved);
+    } catch {
+      // ignore storage read error
+    }
+  }, []);
+
+  const handleYouTubeCookiesChange = useCallback((next: string) => {
+    setYoutubeCookies(next);
+    try {
+      if (next.trim()) {
+        window.localStorage.setItem("clipflow_yt_cookies", next);
+      } else {
+        window.localStorage.removeItem("clipflow_yt_cookies");
+      }
+    } catch {
+      // ignore storage write error
     }
   }, []);
 
@@ -256,7 +280,10 @@ export default function DashboardPage() {
           ...prev.filter((j) => j.id !== created.id),
         ]);
         if (isVercelBackend || getApiBase() === "") {
-          await triggerJobWorkflow(created.id);
+          await triggerJobWorkflow(
+            created.id,
+            payload.youtube_cookies || youtubeCookies || undefined
+          );
         }
       } catch (err) {
         setSubmitError(
@@ -362,7 +389,7 @@ export default function DashboardPage() {
         setActiveJob((prev) => (prev?.id === jobId ? retried : prev));
         setRecentJobs((prev) => prev.map((j) => (j.id === jobId ? retried : j)));
         if (isVercelBackend || getApiBase() === "") {
-          await triggerJobWorkflow(retried.id);
+          await triggerJobWorkflow(retried.id, youtubeCookies || undefined);
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) {
@@ -381,6 +408,7 @@ export default function DashboardPage() {
                 min_duration: stale.min_duration,
                 max_duration: stale.max_duration,
                 auto_schedule: stale.auto_schedule,
+                youtube_cookies: youtubeCookies.trim() || null,
               });
               setActiveJob(recreated);
               setRecentJobs((prev) => [
@@ -388,7 +416,10 @@ export default function DashboardPage() {
                 ...prev.filter((j) => j.id !== jobId && j.id !== recreated.id),
               ]);
               if (isVercelBackend || getApiBase() === "") {
-                await triggerJobWorkflow(recreated.id);
+                await triggerJobWorkflow(
+                  recreated.id,
+                  youtubeCookies.trim() || undefined
+                );
               }
               setBanner(null);
               return;
@@ -533,6 +564,10 @@ export default function DashboardPage() {
               sourceMode={sourceMode}
               onSourceModeChange={setSourceMode}
               uploadPercent={uploadPercent}
+              youtubeCookies={youtubeCookies}
+              onYouTubeCookiesChange={handleYouTubeCookiesChange}
+              showCookiesDrawer={showCookiesDrawer}
+              onToggleCookiesDrawer={setShowCookiesDrawer}
               onSubmitJob={handleSubmitJob}
               onUploadJob={handleUploadJob}
               submitting={submitting}
@@ -548,6 +583,11 @@ export default function DashboardPage() {
               <JobTracker
                 job={activeJob}
                 onRetryJob={handleRetryJob}
+                onOpenCookies={() => {
+                  setSourceMode("url");
+                  setShowCookiesDrawer(true);
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
                 onSwitchToUpload={() => {
                   setSourceMode("file");
                   window.scrollTo({ top: 0, behavior: "smooth" });

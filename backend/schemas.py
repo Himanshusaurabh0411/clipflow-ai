@@ -19,6 +19,7 @@ class JobCreate(BaseModel):
     min_duration: float = Field(default=30.0, ge=10.0, le=50.0)
     max_duration: float = Field(default=58.0, ge=15.0, le=59.0)
     auto_schedule: bool = False
+    youtube_cookies: str | None = Field(default=None, max_length=200_000)
 
     @model_validator(mode="after")
     def _validate_duration_bounds(self):
@@ -38,6 +39,7 @@ class BlobJobCreate(BaseModel):
     min_duration: float = Field(default=30.0, ge=10.0, le=50.0)
     max_duration: float = Field(default=58.0, ge=15.0, le=59.0)
     auto_schedule: bool = False
+    youtube_cookies: str | None = Field(default=None, max_length=200_000)
 
     @model_validator(mode="after")
     def _validate_duration_bounds(self):

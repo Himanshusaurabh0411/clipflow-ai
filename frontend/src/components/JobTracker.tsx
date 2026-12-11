@@ -8,6 +8,7 @@ import {
   Download,
   FileAudio,
   Film,
+  KeyRound,
   Loader2,
   RotateCw,
   Upload,
@@ -19,6 +20,7 @@ interface JobTrackerProps {
   job: Job;
   onRetryJob: (jobId: number) => void;
   onSwitchToUpload?: () => void;
+  onOpenCookies?: () => void;
 }
 
 const PIPELINE_STEPS: {
@@ -41,7 +43,12 @@ const CAPTION_LABELS: Record<string, string> = {
   none: "No Captions",
 };
 
-export function JobTracker({ job, onRetryJob, onSwitchToUpload }: JobTrackerProps) {
+export function JobTracker({
+  job,
+  onRetryJob,
+  onSwitchToUpload,
+  onOpenCookies,
+}: JobTrackerProps) {
   const isFailed = job.status === "failed";
   const isCompleted = job.status === "completed";
   const activeStepIdx = isFailed
@@ -210,17 +217,30 @@ export function JobTracker({ job, onRetryJob, onSwitchToUpload }: JobTrackerProp
             </span>
             {job.error_message}
             {isFailed &&
-              onSwitchToUpload &&
-              job.error_message.includes("Upload File") && (
-                <div className="mt-2.5">
-                  <button
-                    type="button"
-                    onClick={onSwitchToUpload}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/20 px-3 py-1.5 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/30 hover:text-white"
-                  >
-                    <Upload className="h-3.5 w-3.5" />
-                    <span>Switch to Upload File</span>
-                  </button>
+              (onOpenCookies || onSwitchToUpload) &&
+              (job.error_message.includes("Upload File") ||
+                job.error_message.includes("cookies.txt")) && (
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  {onOpenCookies && (
+                    <button
+                      type="button"
+                      onClick={onOpenCookies}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/25 hover:text-white"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
+                      <span>Attach cookies.txt</span>
+                    </button>
+                  )}
+                  {onSwitchToUpload && (
+                    <button
+                      type="button"
+                      onClick={onSwitchToUpload}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/20 px-3 py-1.5 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/30 hover:text-white"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>Switch to Upload File</span>
+                    </button>
+                  )}
                 </div>
               )}
           </div>

@@ -1,11 +1,13 @@
 "use client";
 
-import { useState, type DragEvent, type FormEvent } from "react";
+import { useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
 import {
   AlertCircle,
+  Check,
   Crop,
   Film,
   History,
+  KeyRound,
   Link2,
   Loader2,
   RotateCw,
@@ -24,6 +26,10 @@ interface SubmissionPanelProps {
   sourceMode?: "url" | "file";
   onSourceModeChange?: (mode: "url" | "file") => void;
   uploadPercent?: number | null;
+  youtubeCookies?: string;
+  onYouTubeCookiesChange?: (cookies: string) => void;
+  showCookiesDrawer?: boolean;
+  onToggleCookiesDrawer?: (open: boolean) => void;
   onSubmitJob: (payload: JobCreatePayload) => Promise<void>;
   onUploadJob: (formData: FormData) => Promise<void>;
   submitting: boolean;
@@ -82,6 +88,10 @@ export function SubmissionPanel({
   sourceMode: controlledSourceMode,
   onSourceModeChange,
   uploadPercent,
+  youtubeCookies = "",
+  onYouTubeCookiesChange,
+  showCookiesDrawer,
+  onToggleCookiesDrawer,
   onSubmitJob,
   onUploadJob,
   submitting,
@@ -97,6 +107,12 @@ export function SubmissionPanel({
   const setSourceMode = (mode: "url" | "file") => {
     setInternalSourceMode(mode);
     onSourceModeChange?.(mode);
+  };
+  const [internalCookiesOpen, setInternalCookiesOpen] = useState(false);
+  const cookiesOpen = showCookiesDrawer ?? internalCookiesOpen;
+  const setCookiesOpen = (open: boolean) => {
+    setInternalCookiesOpen(open);
+    onToggleCookiesDrawer?.(open);
   };
   const [youtubeUrl, setYoutubeUrl] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -164,7 +180,16 @@ export function SubmissionPanel({
       min_duration: min,
       max_duration: max,
       auto_schedule: autoSchedule,
+      youtube_cookies: youtubeCookies.trim() || null,
     });
+  };
+
+  const handleCookieFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    onYouTubeCookiesChange?.(text.trim());
+    e.target.value = "";
   };
 
   const errorToShow = localError || submitError;
@@ -451,6 +476,27 @@ export function SubmissionPanel({
 
               <button
                 type="button"
+                onClick={() => setCookiesOpen(!cookiesOpen)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                  youtubeCookies.trim()
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : cookiesOpen
+                    ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-200"
+                    : "border-zinc-800 bg-zinc-900/70 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {youtubeCookies.trim() ? (
+                  <Check className="h-3 w-3" />
+                ) : (
+                  <KeyRound className="h-3 w-3" />
+                )}
+                <span>
+                  {youtubeCookies.trim() ? "cookies.txt Loaded" : "YouTube cookies.txt"}
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowAdvanced(!showAdvanced)}
                 className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-400 transition hover:text-zinc-200"
               >
@@ -459,6 +505,43 @@ export function SubmissionPanel({
               </button>
             </div>
           </div>
+
+          {cookiesOpen && (
+            <div className="mt-3 space-y-2 border-t border-zinc-800/80 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-zinc-300">
+                  YouTube Netscape <code className="text-indigo-300">cookies.txt</code> (for YouTube URLs on Vercel)
+                </span>
+                <div className="flex items-center gap-2">
+                  <label className="cursor-pointer rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[10px] font-semibold text-indigo-200 hover:bg-indigo-500/25">
+                    Load cookies.txt file
+                    <input
+                      type="file"
+                      accept=".txt,text/plain"
+                      onChange={handleCookieFile}
+                      className="sr-only"
+                    />
+                  </label>
+                  {youtubeCookies.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => onYouTubeCookiesChange?.("")}
+                      className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] text-zinc-400 hover:text-red-300"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+              <textarea
+                rows={3}
+                value={youtubeCookies}
+                onChange={(e) => onYouTubeCookiesChange?.(e.target.value)}
+                placeholder="# Netscape HTTP Cookie File — paste cookies.txt contents or click 'Load cookies.txt file' above (kept only in your browser)"
+                className="w-full resize-none rounded-lg border border-zinc-800 bg-[#0d0f17] px-3 py-2 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+          )}
 
           {showAdvanced && (
             <div className="mt-3 space-y-2 border-t border-zinc-800/80 pt-3">

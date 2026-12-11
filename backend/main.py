@@ -95,7 +95,7 @@ def create_job(body: JobCreate, tasks: BackgroundTasks, db: Session = Depends(ge
     db.commit()
     db.refresh(job)
     if not ON_VERCEL:
-        tasks.add_task(run_pipeline, job.id)
+        tasks.add_task(run_pipeline, job.id, body.youtube_cookies)
     return JobOut.model_validate(job)
 
 
@@ -128,7 +128,7 @@ def create_blob_job(body: BlobJobCreate, tasks: BackgroundTasks, db: Session = D
     db.commit()
     db.refresh(job)
     if not ON_VERCEL:
-        tasks.add_task(run_pipeline, job.id)
+        tasks.add_task(run_pipeline, job.id, body.youtube_cookies)
     return JobOut.model_validate(job)
 
 
@@ -190,7 +190,7 @@ def upload_local_job(
     db.commit()
     db.refresh(job)
     if not ON_VERCEL:
-        tasks.add_task(run_pipeline, job.id)
+        tasks.add_task(run_pipeline, job.id, body.youtube_cookies)
     return JobOut.model_validate(job)
 
 
@@ -221,7 +221,7 @@ def retry_job(job_id: int, tasks: BackgroundTasks, db: Session = Depends(get_db)
     db.commit()
     db.refresh(job)
     if not ON_VERCEL:
-        tasks.add_task(run_pipeline, job.id)
+        tasks.add_task(run_pipeline, job.id, body.youtube_cookies)
     return JobOut.model_validate(job)
 
 
@@ -548,18 +548,28 @@ def _require_internal_secret(x_clipflow_internal: str | None = Header(default=No
 
 
 @app.post("/api/internal/jobs/{job_id}/download")
-def internal_step_download(job_id: int, _: None = Depends(_require_internal_secret)):
+def internal_step_download(
+    job_id: int,
+    body: dict = Body(default_factory=dict),
+    _: None = Depends(_require_internal_secret),
+):
     try:
-        return step_download(job_id)
+        cookies = body.get("youtube_cookies")
+        return step_download(job_id, youtube_cookies=str(cookies) if cookies else None)
     except Exception as exc:
         mark_job_failed(job_id, str(exc))
         raise HTTPException(500, str(exc)) from exc
 
 
 @app.post("/api/internal/jobs/{job_id}/transcribe")
-def internal_step_transcribe(job_id: int, _: None = Depends(_require_internal_secret)):
+def internal_step_transcribe(
+    job_id: int,
+    body: dict = Body(default_factory=dict),
+    _: None = Depends(_require_internal_secret),
+):
     try:
-        return step_transcribe(job_id)
+        cookies = body.get("youtube_cookies")
+        return step_transcribe(job_id, youtube_cookies=str(cookies) if cookies else None)
     except Exception as exc:
         mark_job_failed(job_id, str(exc))
         raise HTTPException(500, str(exc)) from exc

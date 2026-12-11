@@ -44,19 +44,21 @@ async function callBackendStep<T>(path: string, body?: unknown): Promise<T> {
   return (await res.json()) as T;
 }
 
-async function downloadStep(jobId: number) {
+async function downloadStep(jobId: number, youtubeCookies?: string) {
   "use step";
   console.log(`[workflow] job ${jobId}: download step`);
   return callBackendStep<{ job_id: number; raw_blob_url?: string }>(
-    `/api/internal/jobs/${jobId}/download`
+    `/api/internal/jobs/${jobId}/download`,
+    youtubeCookies ? { youtube_cookies: youtubeCookies } : undefined
   );
 }
 
-async function transcribeStep(jobId: number) {
+async function transcribeStep(jobId: number, youtubeCookies?: string) {
   "use step";
   console.log(`[workflow] job ${jobId}: transcribe step`);
   return callBackendStep<{ job_id: number; transcript_blob_url?: string }>(
-    `/api/internal/jobs/${jobId}/transcribe`
+    `/api/internal/jobs/${jobId}/transcribe`,
+    youtubeCookies ? { youtube_cookies: youtubeCookies } : undefined
   );
 }
 
@@ -111,14 +113,17 @@ async function checkBackendDatabaseStep() {
   return false;
 }
 
-export async function processVideoJobWorkflow(jobId: number) {
+export async function processVideoJobWorkflow(
+  jobId: number,
+  youtubeCookies?: string
+) {
   "use workflow";
   console.log(`[workflow] starting job ${jobId}`);
 
   try {
     const useParallelRenders = await checkBackendDatabaseStep();
-    await downloadStep(jobId);
-    await transcribeStep(jobId);
+    await downloadStep(jobId, youtubeCookies);
+    await transcribeStep(jobId, youtubeCookies);
     const { clip_ids: clipIds } = await analyzeStep(jobId);
 
     if (useParallelRenders) {

@@ -94,6 +94,7 @@ export interface JobCreatePayload {
   min_duration: number;
   max_duration: number;
   auto_schedule: boolean;
+  youtube_cookies?: string | null;
 }
 
 export interface BlobJobCreatePayload {
@@ -107,6 +108,7 @@ export interface BlobJobCreatePayload {
   min_duration: number;
   max_duration: number;
   auto_schedule: boolean;
+  youtube_cookies?: string | null;
 }
 
 export interface ClipUpdatePayload {
